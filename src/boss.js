@@ -15,6 +15,10 @@ import { treeFx } from './arbre.js';     // X11c : TEMPS SUSPENDU (+3 s de chron
 import { ereShip, ereCurrent } from './eres.js'; // X18b : le boss aussi devient RÉALISTE au fil des vagues · BXA : `ereCurrent` — l'ÈRE (d) choisit la déclinaison du VISAGE dessiné
 import { vfxPlay, vfxUpdate, vfxDraw, vfxImg, vfxTint, vfxReady } from './vfx.js'; // VFX1 : le KIT D'EFFETS partagé — planches du Monolithe branchées sur MONO3 (les formes restent le REPLI tant qu'une image n'est pas chargée)
 import { loadReducedFlash } from './storage.js'; // ECL4 — « Flashs réduits » (photosensibilité) : LU UNE FOIS au spawn du boss → this.eclNoFlash
+import { initHydre3D, hydre3DReady, renderHydre3D, getHydre3DCanvas, setHydre3DClip, setHydre3DBite, setHydre3DExposed, getHydre3DMouth } from './hydre3d_webgl.js'; // H3DW — l'Hydre en VRAIE 3D temps réel (WebGL), PAR DÉFAUT (désactivable avec ?no3d)
+import { initChimere3D, chimere3DReady, renderChimere3D, getChimere3DCanvas, setChimere3DClip, setChimere3DExposed, getChimere3DMouth } from './chimere3d_webgl.js'; // C3DW — la Chimère en VRAIE 3D (v2 : 1 tête de lion cornue + queue-serpent), PAR DÉFAUT (?no3d pour la 2D de secours)
+import { initMatriarcha3D, matriarcha3DReady, renderMatriarcha3D, getMatriarcha3DCanvas, setMatriarcha3DClip, setMatriarcha3DExposed } from './matriarcha3d_webgl.js'; // MAT3DW — la Matriarcha (reine-ruche) en VRAIE 3D, PAR DÉFAUT (?no3d pour la 2D de secours)
+import { initBoss3D, boss3DReady, renderBoss3D, getBoss3DCanvas, setBoss3DClip, setBoss3DExposed, boss3DHasModel } from './boss3d_webgl.js'; // B3DW — module 3D GÉNÉRIQUE pour Prisme/Éclipse/Tisserand/Architecte (Monolithe traité à part : mur), PAR DÉFAUT (?no3d pour la 2D de secours)
 // X13d : la table DE RÉFÉRENCE DU DPS (docs/dps-ref.json) vit ICI — les vagues
 // la lisent (enemies.js : waveHpTotal / ENEMY_MIN_TTK), le boss se paie dessus.
 // Le cycle d'imports ancien (boss ↔ enemies) MEURT : boss.js ne dépend plus de
@@ -40,6 +44,17 @@ const TARGET_Y = 160; // altitude à laquelle le boss vient en découdre
 // du crachat en 3D, CHARGÉE UNE FOIS au chargement du module — fetch absent ou
 // hors drapeau : le REPLI 2D (position de gueule actuelle) tient.
 const HYD3D = typeof location !== 'undefined' && new URLSearchParams(location.search).has('hyd3d');
+// H3DW — l'Hydre en VRAIE 3D TEMPS RÉEL (WebGL/Three.js), DISTINCTE des sprites
+// `hyd3d`. Derrière `?h3d` : le corps + têtes 2D se TAISENT, la créature glTF est
+// rendue hors-écran puis drawImage dans le canvas du jeu. PAS le défaut.
+const H3DW = typeof location !== 'undefined' && !new URLSearchParams(location.search).has('no3d'); // l'Hydre 3D TEMPS RÉEL est désormais LA version par défaut (plus besoin de ?h3d) — ?no3d pour revenir au rendu 2D de secours
+const NOHEART = typeof location !== 'undefined' && new URLSearchParams(location.search).has('noheart');
+const NO3D = typeof location !== 'undefined' && new URLSearchParams(location.search).has('no3d');
+const C3DW = typeof location !== 'undefined' && !new URLSearchParams(location.search).has('no3d'); // la Chimère 3D v2 (1 tête de lion cornue + queue-serpent) est désormais LA version par défaut comme l'Hydre — ?no3d pour revenir au rendu 2D de secours
+const MAT3DW = typeof location !== 'undefined' && !new URLSearchParams(location.search).has('no3d'); // la Matriarcha 3D (reine-ruche) est LA version par défaut — ?no3d pour la 2D de secours
+const B3DW = typeof location !== 'undefined' && !new URLSearchParams(location.search).has('no3d'); // module 3D générique (Prisme/Éclipse/Tisserand/Architecte) par défaut — ?no3d pour la 2D de secours
+const BOSS3D_SCALE = { prisme: 2.3, eclipse: 2.2, tisserand: 2.5, architecte: 2.3 }; // échelle pxH par kind (à affiner au goût)
+const BOSS3D_YOFF = { prisme: 0.05, eclipse: 0.0, tisserand: 0.08, architecte: 0.1 };  // décalage vertical du centre (fraction de t.h)
 const HYD3D_SCALE = 360 / 512;                                        // H3D2 : 512 → ~360 px à l'écran
 const HYD3D_FADE = 0.15;                                              // s — fondu croisé à l'ouverture ET à la fermeture
 const HYD3D_ANCHOR = { bcx: 256, bcy: 253.8, hx: 256, hy: 268.1 };    // anchors.json : bodyCenter + heart
@@ -67,6 +82,12 @@ const HYD3D_GAZ = { mf: null };              // states.gaz.mouth_per_frame (ou n
 // sans drapeau : RIEN ne change. Toute lecture passe par hydHeadBase(i).
 const HYD3D_SOCK = { C: [256, 205.5], L: [201.1, 232.4], R: [310.9, 232.4] };
 const HYD3D_SOCK_ORD = ['L', 'C', 'R'];      // tête i (0 gauche · 1 centre · 2 droite) ↔ clé de socle
+// H3D18 — round 4 : les cous latéraux MONTENT EN ÉVENTAIL. L'AZIMUT DE REPOS de
+// chaque tête (socle → gueule de repos) sert à faire PARTIR et REVENIR sa planche
+// de morsure depuis SA pose (pas le centre) : plus de recentrage à l'aller/retour.
+// θ tel que ctx.rotate(θ) amène la tête cabrée (vers le HAUT) vers cette direction :
+// atan2(dx, −dy). Rempli au chargement des ancres (repos.mouth0/1/2 : 0=C 1=L 2=R).
+const HYD3D_REST = [0, 0, 0];                 // tête i (0 L · 1 C · 2 R) → rotation de repos (rad)
 // H3D10 — LA MORSURE EN 3D : les CINQ planches bite* de la plongée. La gueule
 // d'une tête qui MORD (bitePh 1 à 4) part de SON SOCLE (HYD3D_SOCK — H3D9) sur
 // une planche TOURNÉE de son azimut : NÉGATIF → la gueule vers la DROITE (+x)
@@ -92,7 +113,10 @@ const HYD3D_BITE_EX = Math.PI / 12;           // le RESTE entre la planche et l'
 // H3D13 — ce n'est plus que le REPLI de st : la distance VÉRITABLE mouth −
 // rootPivot est PAR planche dans HYD3D_BITE (`pf`) — un scalaire unique ne
 // suffit plus dès que l'étirement est UNIFORME.
-const HYD3D_BITE_LEN = [91.4, 73.1, 243.8, 457.1, 609.5, 670.5, 646.1, 438.9, 243.8, 134.1];
+// H3D15 — re-rendu round 2 : cabrage (0-2, gueule HAUTE, pf court) → plongée
+// (3-7, pf croît jusqu'à la portée max) → retrait (8-9). Repli de bitep00 (0°) ;
+// le chemin live recalcule pf par planche depuis anchors.json.
+const HYD3D_BITE_LEN = [83.6, 90.2, 93.5, 36.7, 117.4, 331.8, 539.2, 656.4, 552.7, 274.0];
 if (HYD3D) fetch('assets/boss/hydre3d/anchors.json').then(r => (r.ok ? r.json() : null))
   .then(j => { const s = j && j.states;                          // UNE FOIS — hors drapeau : RIEN
     HYD3D_CR.mf = (s && s.crachat && s.crachat.mouth_per_frame) || null;
@@ -101,6 +125,12 @@ if (HYD3D) fetch('assets/boss/hydre3d/anchors.json').then(r => (r.ok ? r.json() 
     HYD3D_GAZ.mf = (s && s.gaz && s.gaz.mouth_per_frame) || null; // H3D8 — states.gaz (12 frames)
     const sk = s && s.repos && s.repos.sockets;                   // H3D9 — les SOCLES des têtes (ou absents)
     if (sk && sk.C && sk.L && sk.R) { HYD3D_SOCK.C = sk.C; HYD3D_SOCK.L = sk.L; HYD3D_SOCK.R = sk.R; }
+    const rp0 = s && s.repos;                                     // H3D18 — gueules de repos : 0=C 1=L 2=R (école mouths)
+    const restM = rp0 && [rp0.mouth1, rp0.mouth0, rp0.mouth2];    // réordonnées en tête i : 0=L(mouth1) · 1=C(mouth0) · 2=R(mouth2)
+    for (let i = 0; restM && i < 3; i++) {                        // l'AZIMUT de repos de chaque tête (socle → sa gueule)
+      const so = HYD3D_SOCK[HYD3D_SOCK_ORD[i]], mo = restM[i];
+      if (so && mo) HYD3D_REST[i] = Math.atan2(mo[0] - so[0], -(mo[1] - so[1])); // rotate(θ) amène le cabrage (vers le haut) vers sa direction de repos
+    }
     const bk = j && j.bite;                                       // H3D14 — bite.* : rootPivot → GUEULE RECALÉ depuis anchors.json (plus sûr que la table figée)
     for (let q = 0; bk && q < HYD3D_BITE.length; q++) {
       const d = bk[HYD3D_BITE[q].im.replace('hydre-', '')];       // bitep00, bitem60…
@@ -1045,21 +1075,21 @@ const HYD_BITE_OPEN = 0.8;   // rad — gueule GRANDE OUVERTE (repère de la tê
 const HYD_BITE_RECUL = 20;   // px — le RECUL le long du cou pendant la visée
 const HYD_BITE_REACH = 470;  // px — portée MAX depuis sa base (HYD11a : le vaisseau est vers y ≈ 730 — petites têtes : 330)
 const HYD_BITE_REACH_S = 330; // …les petites têtes mordent plus court
-const HYD_BITE_CD = [[5, 8], [4, 6], [3, 4]]; // s ENTRE morsures — par phase (par tête, décalées)
+const HYD_BITE_CD = [[3.2, 4.8], [2.2, 3.4], [1.5, 2.3]]; // s ENTRE morsures — par phase (par tête, décalées) · HYDdiff (15 déc) : MORD BEAUCOUP PLUS SOUVENT (chaque morsure = 1 vie) — avant [[5,8],[4,6],[3,4]], jugée « trop simple »
 const HYD_DASH7 = [7, 6];      // holo — le pointillé de la ligne d'annonce (table HOISTÉE)
 const HYD_DASH5 = [5, 4];      // holo — le contour pointillé de la traînée (table HOISTÉE)
 // ——— HYD4b (étape 2/3) : CRACHATS et NUAGE DE GAZ. La MORSURE HYD3 est
 // GARDÉE ; ces deux attaques S'ALTERNENT toutes les HYD_AT_CAD s (P1 · P2+)
 // quand l'Hydre n'est PAS occupée (hydBusy) et qu'AUCUNE tête ne mord.
-const HYD_AT_CAD = [3.4, 3];   // s ENTRE attaques — P1 · P2+ (l'alternance hydFlip)
+const HYD_AT_CAD = [2.3, 1.8]; // s ENTRE attaques — P1 · P2+ (l'alternance hydFlip) · HYDdiff : crachats/gaz PLUS SERRÉS (avant [3.4,3])
 const HYD_AT_BACK = 1.0;       // s — HYD6 : après CHAQUE fenêtre de cabrage, la 1ʳᵉ attaque du scheduleur est due ici
 const HYD_CR_ARM = 0.9;        // s : l'ARMEMENT des crachats — la gueule s'ouvre, la lueur charge
 const HYD_CR_FIRE = 0.3;       // s — H3D6 : LE TIR après l'armement — le sprite `hydre-crachat` CRACHE 0,3 s DE PLUS (frames → 7)
 const HYD_GAZ_ANN = 1.0;       // s : l'ANNONCE du nuage — le corps GONFLE, bulles vertes
-const HYD_GLOB_N = 5;          // le nombre de globes de l'ÉVENTAIL (± HYD_FAN_A rad)
-const HYD_GLOB_V = 110;        // px/s — les globes sont LENTS (ils se lisent)
-const HYD_FAN_A = 0.5;         // rad — l'ÉVENTAIL : ±HYD_FAN_A AUTOUR de la visée
-const HYD_GLOB_SZ = 20;        // px — la boîte de collision du globe (son sprite fait 48)
+const HYD_GLOB_N = 7;          // le nombre de globes de l'ÉVENTAIL (± HYD_FAN_A rad) · HYDdiff : éventail PLUS DENSE (avant 5)
+const HYD_GLOB_V = 155;        // px/s — les globes vont PLUS VITE (restent lisibles) · HYDdiff (avant 110)
+const HYD_FAN_A = 0.58;        // rad — l'ÉVENTAIL : ±HYD_FAN_A AUTOUR de la visée · HYDdiff : plus large (avant 0.5)
+const HYD_GLOB_SZ = 25;        // px — la boîte de collision du globe (sprite venimeux plus gros/badass) · HYDdiff (avant 20)
 const HYD_CR_COL = '#7dff4a';  // la LUEUR VERTE de l'armement (charge-glow TEINTE)
 const HYD_GAZ_COL = '#5ad63e'; // le VERT du nuage (shockwave-ring TEINTE + voile)
 const HYD_POI_R = 30;          // px — le rayon des FLAQUES ('disc' non létales, fx 'ralenti')
@@ -1079,17 +1109,17 @@ const HYD_GAZ_GRAZE = 26;      // px — sa marge de frôlement
 // own = 8 : hydRelAll le libère — CHI8). P2+ : la morsure peut venir de DEUX
 // têtes à HYD_BITE_GAP2 s d'écart — JAMAIS trois.
 const HYD_BITE_GAP2 = 0.6;    // s — P2+ : la DEUXIÈME tête mord 0,6 s après la première
-const HYD_SV_CAD = 8;         // s — au plus UNE SALVE toutes les 8 s (P3)
+const HYD_SV_CAD = 5;         // s — au plus UNE SALVE toutes les 5 s (P3) · HYDdiff : plus fréquente (avant 8)
 const HYD_SV_ANN = 1.0;       // s — l'annonce de la salve : les TROIS gueules s'ouvrent (0,9-1,1)
-const HYD_SV_N = 3;           // globes PAR TÊTE — l'ÉVENTAIL de SA tête (± HYD_SV_FAN rad)
-const HYD_SV_FAN = 0.35;      // rad — l'ouverture de l'éventail d'une tête (plus étroit que crachats)
+const HYD_SV_N = 4;           // globes PAR TÊTE — l'ÉVENTAIL de SA tête (± HYD_SV_FAN rad) · HYDdiff : plus dense (avant 3 → 12 globes au total)
+const HYD_SV_FAN = 0.42;      // rad — l'ouverture de l'éventail d'une tête · HYDdiff : plus large (avant 0.35)
 const HYD_SV_SLOT = HYD_GLOB_N; // les globes de salve naissent APRÈS ceux des crachats (jamais d'écrasement)
-const HYD_BW_CD = 9;          // s — au plus UN GROS SOUFFLE toutes les 9 s (P3)
+const HYD_BW_CD = 6;          // s — au plus UN GROS SOUFFLE toutes les 6 s (P3) · HYDdiff : plus fréquent (avant 9)
 const HYD_BW_ARM = 1.1;       // s — l'ARMEMENT de la tête centrale (gueule qui charge, visée)
 const HYD_BW_LOCK = 0.2;      // s — la visée SE FIGE ce moment avant le souffle (école CHI_FIX)
 const HYD_BW_T = 1.0;         // s — le CÔNE toxique mord (l'entrée 'cone')
-const HYD_BW_A = 0.34;        // rad — sa demi-ouverture (contrat FX3 'cone')
-const HYD_BW_LEN = 400;       // px — sa longueur
+const HYD_BW_A = 0.4;         // rad — sa demi-ouverture (contrat FX3 'cone') · HYDdiff : cône plus large (avant 0.34)
+const HYD_BW_LEN = 470;       // px — sa longueur · HYDdiff : cône plus long (avant 400)
 const HYD_BW_GRAZE = 24;      // px — sa marge de frôlement
 const HYD_GLOB_POOL = HYD_SV_SLOT + 3 * HYD_SV_N; // le pool `hydGlob` — crachats + salve, zéro allocation
 
@@ -1397,6 +1427,11 @@ function chimereNeckCol(i) {
 // ensuite que des fills, zéro allocation par frame. FORME PROVISOIRE : un
 // sprite de flamme le remplacera un jour (alors ce cache restera null).
 let chiGrad = null;
+// CHI-BOLT — les points du canal de l'ÉCLAIR, cuits en module (zéro allocation/frame).
+// chiBX/Y = le canal principal (local gueule) ; CHI_BOLT_SEG = sa finesse.
+const CHI_BOLT_SEG = 28;
+const chiBX = new Float64Array(CHI_BOLT_SEG + 1);
+const chiBY = new Float64Array(CHI_BOLT_SEG + 1);
 let hydGrad = null;   // HYD4c — le dégradé vert du CÔNE toxique, cuit UNE FOIS (école chiGrad)
 
 // ——— HYD3a : CR ÂNE + MÂCHOIRE — LA TÊTE QUI MORSDure ———————————————
@@ -1809,6 +1844,11 @@ export class Boss {
   constructor(wave) {
     const info = bossInfoFor(wave);
     this.kind = info.kind;
+    if (H3DW && this.kind === 'hydre') initHydre3D(); // H3DW — PRÉCHARGE le modèle 3D dès la CRÉATION du boss (pendant la descente d'entrée + l'annonce) : le glb se charge/parse/préchauffe AVANT le combat → plus de freeze au spawn
+    if (C3DW && this.kind === 'chimere') initChimere3D(); // C3DW — idem pour la Chimère 3D
+    if (MAT3DW && this.kind === 'matriarcha') initMatriarcha3D(); // MAT3DW — préchauffe la reine 3D au spawn
+    if (B3DW && boss3DHasModel(this.kind) && this.kind !== 'monolith') initBoss3D(this.kind); // B3DW — préchauffe le modèle 3D générique (Prisme/Éclipse/Tisserand/Architecte)
+    if (B3DW && this.kind === 'monolith') initBoss3D('monolith'); // B3DW — le Monolithe (mur) : même module, positionnement spécial (bande pleine largeur)
     this.index = info.index; // palier 1, 2, 3… : PV et cadence montent
     this.etage = Math.max(1, Math.floor((wave - 1) / FINAL_WAVE) + 1); // X26 B1 : l'ÉTAGE fixe le NOMBRE de pièces (2 · 3 · 4+)
     const t = BOSS_TYPES[this.kind];
@@ -2113,6 +2153,7 @@ export class Boss {
     this.biteAimLock = -1;       // la tête en VISÉE (-1 : aucune — jamais deux à la fois)
     this.biteAim = false;        // signal → main.js : début d'une visée (le son d'annonce)
     this.biteSnap = false;       // signal → main.js : la gueule CLAQUE (son + secousse)
+    this.hydSfx = '';            // HYD-SFX — signal → main.js : la VOIX d'attaque à jouer (hydSpit/hydGas/hydBreath/hydRoar), lue puis vidée
     this.bites = [];
     for (let i = 0; i < this.heads.length; i++) this.bites.push({ on: false, x: W / 2, y: H - 70, r: HY.headR, phase: 0 });
     // ——— HYD4a : LA RÈGLE — l'HORLOGE DU CABRAGE et son signal. « Frappe le
@@ -4041,12 +4082,14 @@ export class Boss {
                 this.biteAimLock = i;
                 if (this.phaseN >= 2) this.biteAimT0 = this.time; // HYD4c — l'écart de la seconde
                 this.biteAim = true;                       // signal → main.js (le son d'annonce)
+                this.hydSfx = 'hydRoar';                   // HYD-SFX — le RUGISSEMENT de la gueule qui se cabre
               } else if (this.phaseN >= 2 && this.biteAim2 < 0
                   && i !== this.biteAimLock                // HYD4c — P2+ : la SECONDE tête vise…
                   && this.time - this.biteAimT0 >= HYD_BITE_GAP2) { // …0,6 s APRÈS — JAMAIS trois
                 h.bitePh = 1; h.biteT = HYD_BITE_AIM;
                 this.biteAim2 = i;                         // son PROPRE verrou (l'autre tient)
                 this.biteAim = true;                       // signal → main.js (le son d'annonce)
+                this.hydSfx = 'hydRoar';                   // HYD-SFX — le RUGISSEMENT de la seconde gueule
               } else h.biteCd = 1.5;                       // les verrous sont pris — elle réessaie
             }
           } else if (h.bitePh === 1) {                     // — VISÉE : le RECUL le long du cou
@@ -4066,7 +4109,11 @@ export class Boss {
               const ax = hx0 + h.bdx, ay = hy0 + h.bdy;
               let dx2 = sx - ax, dy2 = sy - ay;            // en LIGNE DROITE vers lui…
               const dl = Math.hypot(dx2, dy2) || 1; dx2 /= dl; dy2 /= dl;
-              const dd = Math.min(dl, h.small ? HYD_BITE_REACH_S : HYD_BITE_REACH); // portée bornée
+              // H3D — en 3D temps réel la base de la tête est plus haute : on ALLONGE la portée (×1,28)
+              // pour qu'une tête puisse VRAIMENT atteindre le vaisseau jusqu'en BAS de l'écran et le mordre
+              // (la hitbox suit). Le jeu 2D par défaut garde sa portée d'origine.
+              const hydReach = (h.small ? HYD_BITE_REACH_S : HYD_BITE_REACH) * (H3DW ? 1.28 : 1);
+              const dd = Math.min(dl, hydReach);           // portée bornée
               h.brx = h.bdx; h.bry = h.bdy;                // le départ : le recul de la visée…
               h.bex = dx2 * dd; h.bey = dy2 * dd;          // …l'about : vers le point verrouillé
               h.bitePh = 2; h.biteT = HYD_BITE_HIT;
@@ -4115,7 +4162,7 @@ export class Boss {
           // HYD9 — GARDE-FOU : la tête ne peut JAMAIS être plus loin que son cou.
           // |b| au-delà de la portée max prévue (+20 %) → BORNÉ (le vecteur est
           // RESCALÉ — la tête reste sur son cou, quelle que soit la trajectoire).
-          const hydMB = (h.small ? HYD_BITE_REACH_S : HYD_BITE_REACH) * 1.2;
+          const hydMB = (h.small ? HYD_BITE_REACH_S : HYD_BITE_REACH) * (H3DW ? 1.28 : 1) * 1.2;
           const hydBL = Math.hypot(h.bdx, h.bdy);
           if (hydBL > hydMB) { const hydKb = hydMB / hydBL; h.bdx *= hydKb; h.bdy *= hydKb; }
         }
@@ -4323,7 +4370,10 @@ export class Boss {
       if (fr) mo = this.hydCrH === 2 ? fr.mouth2 : this.hydCrH === 0 ? fr.mouth1 : fr.mouth0;
     }
     let mx, my;                                                        // le point de NAISSANCE des globes…
-    if (mo) {                                                          // cellule → MONDE : bodyCenter posé sur (this.x, this.y)…
+    const mouth3d = H3DW ? getHydre3DMouth(this.hydCrH) : null;        // la VRAIE gueule 3D visible (px écran)
+    if (mouth3d) {                                                     // H3DW : les globes naissent de LA GUEULE RENDUE (plus de décalage corps/tête)
+      mx = mouth3d.x; my = mouth3d.y;
+    } else if (mo) {                                                   // cellule → MONDE : bodyCenter posé sur (this.x, this.y)…
       mx = this.x + (mo[0] - HYD3D_ANCHOR.bcx) * HYD3D_SCALE;          // …décalage ANCRE × échelle
       my = this.y + (mo[1] - HYD3D_ANCHOR.bcy) * HYD3D_SCALE;
     } else {                                                           // le REPLI 2D — COMME dans tickHydra (le pool `bites`)…
@@ -4345,6 +4395,7 @@ export class Boss {
       this.hydGlob[k] = b;                                  // référencés — lus, JAMAIS realloc
     }
     this.fxHit = Math.max(this.fxHit, 1);                   // le jus DU CRACHAT (main.js paie)
+    this.hydSfx = 'hydSpit';                                // HYD-SFX — le crachat acide
     if (h.bitePh === 0) h.bov = 0;                          // la gueule se REFERME
     this.hydCrSt = 0; this.hydCrT = 0; this.hydCrH = -1;
     this.hydCrFT = HYD_CR_FIRE;                             // H3D6 — LE TIR : le sprite CRACHE 0,3 s DE PLUS (frames → 7)
@@ -4362,8 +4413,10 @@ export class Boss {
     // H3D8 — en rendu 3D l'ONDE du nuage part TOUJOURS DU CORPS (this.x,
     // this.y) — PAS des gueules : states.gaz.mouth_per_frame (HYD3D_GAZ) est
     // chargé UNE FOIS pour l'état 'gaz' (école H3D7 — arm), comme en 2D.
-    this.hydGazR = this.pushRing(this.x, this.y, HYD_GAZ_V, H * HYD_GAZ_RW, HYD_GAZ_W, 'ralenti', true, HYD_GAZ_GRAZE, 0);
+    const gazY = H3DW ? this.y - this.t.h * 0.42 : this.y; // HYD-CORE : en 3D l'onde part du CŒUR VISIBLE (centre du modèle ≈ y−0,42·h), pas du centre logique (≈60 px plus bas) → plus de « lumière décalée du cœur »
+    this.hydGazR = this.pushRing(this.x, gazY, HYD_GAZ_V, H * HYD_GAZ_RW, HYD_GAZ_W, 'ralenti', true, HYD_GAZ_GRAZE, 0);
     this.fxHit = Math.max(this.fxHit, 1);                   // le jus de l'onde (main.js paie)
+    this.hydSfx = 'hydGas';                                 // HYD-SFX — le « fsssshh » du nuage toxique
     this.hydGazSt = 0; this.hydGazT = 0;
   }
 
@@ -4394,6 +4447,7 @@ export class Boss {
     if (this.hydBwCd <= 0 && this.hydCabT > HYD_BW_ARM + HYD_BW_T) { // ——— LE GROS SOUFFLE : la tête CENTRALE s'ARME (ECL7)
       this.hydBwCd = HYD_BW_CD;
       this.hydBwSt = 1; this.hydBwT = HYD_BW_ARM;
+      this.hydSfx = 'hydRoar';                              // HYD-SFX — le RUGISSEMENT d'armement du gros souffle
       const hbs = this.hydHeadBase(1);                      // H3D9 — la base du centre (socle 3D sous `hyd3d`)
       vfxPlay('charge-glow', hbs.x, hbs.y,
         { dur: HYD_BW_ARM, s0: 0.5, scale: 2.6, tint: HYD_CR_COL, additive: true });
@@ -4416,23 +4470,34 @@ export class Boss {
     const sx = Number.isFinite(this.px) ? this.px : 0;      // le vaisseau…
     const sy = Number.isFinite(this.py) ? this.py : 760;    // …la VISÉE des globes
     for (let i = 0; i < this.heads.length; i++) {           // les TROIS têtes ENSEMBLE
-      const h = this.heads[i];                              // le CENTRE DE LA GUEULE — MÊME formule que `bites`…
-      const hbs = this.hydHeadBase(i);                      // …MAIS H3D9 : la base de SA tête (socle 3D sous `hyd3d`)
-      const hoxL = hbs.x - this.x;
-      const oyL = hbs.y + h.bdy;
-      const rotB = Math.atan2(oyL + (h.small ? 8 : 13) - (this.y - this.t.h * 0.16),
-        (hoxL + h.bdx) - hoxL * 0.7) + Math.PI / 2;
-      const mx = hbs.x + h.bdx + 26 * Math.sin(rotB);
-      const my = oyL - 26 * Math.cos(rotB);
+      const h = this.heads[i];                              // le CENTRE DE LA GUEULE…
+      let mx, my;
+      const mouth3d = H3DW ? getHydre3DMouth(i) : null;     // H3DW : la VRAIE gueule 3D rendue
+      if (mouth3d) { mx = mouth3d.x; my = mouth3d.y; }
+      else {                                                // repli 2D (socle de tête — école `bites`)
+        const hbs = this.hydHeadBase(i);
+        const hoxL = hbs.x - this.x;
+        const oyL = hbs.y + h.bdy;
+        const rotB = Math.atan2(oyL + (h.small ? 8 : 13) - (this.y - this.t.h * 0.16),
+          (hoxL + h.bdx) - hoxL * 0.7) + Math.PI / 2;
+        mx = hbs.x + h.bdx + 26 * Math.sin(rotB);
+        my = oyL - 26 * Math.cos(rotB);
+      }
       const a0 = Math.atan2(sy - my, sx - mx);              // SA visée — chaque tête VISE SON OWN
       for (let q = 0; q < HYD_SV_N; q++) {                  // l'ÉVENTAIL de cette tête : ±HYD_SV_FAN répartis
         const a = a0 + ((q - (HYD_SV_N - 1) / 2) * HYD_SV_FAN * 2) / (HYD_SV_N - 1);
-        const b = this.pushSigAt(mx, my, a, HYD_GLOB_V, HYD_GLOB_SZ, 'ralenti');
+        // HYDdiff2 — LA SALVE DEVIENT LÉTALE : fx '' (plus 'ralenti') → elle PASSE
+        // par la branche mortelle (main.js) : UN globe touché = UNE VIE (combo
+        // cassé en prime via b.sig). C'est LE gros coup visé, télégraphié 1 s par
+        // les TROIS gueules qui s'ouvrent, toutes les HYD_SV_CAD s — ESQUIVABLE,
+        // pas du spam. Le CRACHAT (drizzle) reste 'ralenti' NON létal (lisibilité).
+        const b = this.pushSigAt(mx, my, a, HYD_GLOB_V * 1.15, HYD_GLOB_SZ, '');
         b.hyd = 1;                                          // LE TAG : sa flaque au sol (hydPoiTick)
         this.hydGlob[HYD_SV_SLOT + i * HYD_SV_N + q] = b;   // référencés — lus, JAMAIS realloc
       }
     }
     this.fxHit = Math.max(this.fxHit, 1);                   // le jus DE LA SALVE (main.js paie)
+    this.hydSfx = 'hydSpit';                                // HYD-SFX — les TROIS gueules crachent ensemble
     for (let i = 0; i < this.heads.length; i++) { const h = this.heads[i];
       if (h.bitePh === 0) h.bov = 0; }                      // les gueules se REFERMENT
     this.hydSvSt = 0; this.hydSvT = 0;
@@ -4473,6 +4538,7 @@ export class Boss {
         this.hydBwPut(d); }                                 // x,y = la gueule — monde RECORDE aussi
       else this.hydBwPut(null);                             // (les flaques du bout lisent ce monde)
       this.fxHit = Math.max(this.fxHit, 2);                 // GROS COUP — le zoom + l'aberration
+      this.hydSfx = 'hydBreath';                            // HYD-SFX — la bourrasque toxique DÉFERLE
       this.hydBwSt = 2; this.hydBwT = HYD_BW_T;
       return;
     }
@@ -4510,7 +4576,9 @@ export class Boss {
       if (fr) mo = fr.mouth0;                                          // la tête CENTRALE — jamais mouth1/2
     }
     let mx, my;                                                        // l'origine du cône EN MONDE…
-    if (mo) {                                                          // cellule → monde : bodyCenter posé sur (this.x, this.y)…
+    const mouth3d = H3DW ? getHydre3DMouth(1) : null;                  // H3DW : la VRAIE gueule centrale rendue
+    if (mouth3d) { mx = mouth3d.x; my = mouth3d.y; }
+    else if (mo) {                                                     // cellule → monde : bodyCenter posé sur (this.x, this.y)…
       mx = this.x + (mo[0] - HYD3D_ANCHOR.bcx) * HYD3D_SCALE;          // …décalage ANCRE × échelle
       my = this.y + (mo[1] - HYD3D_ANCHOR.bcy) * HYD3D_SCALE;
     } else {                                                           // le REPLI 2D — COMME dans hydBwTick (pool `bites`)…
@@ -6700,6 +6768,7 @@ export class Boss {
     const RINGSPR = vfxImg('shockwave-ring'); // 256 × 256 — pivot 128,128
     if (RINGSPR) for (let i = 0; i < this.rings.length; i++) { const r = this.rings[i];
       if (!r.on || r.ann > 0 || r.r < 8) continue; // l'annonce pointillée suffit ; trop petit : rien
+      if (this.kind === 'hydre' && r.fx === 'ralenti') continue; // HYD4b — le NUAGE DE GAZ a son rendu VOLUMÉTRIQUE (drawBossRings) : pas de sprite étiré/pixelisé
       const col = FX_RING_COL[r.fx] ?? '#35e0ff';
       const src = vfxTint('shockwave-ring', col) || RINGSPR;
       const f = Math.min(4, ((r.r / r.rMax) * 5) | 0); // la cellule suit le RAYON
@@ -6772,14 +6841,33 @@ export class Boss {
             ctx.drawImage(esrc, 0, 0, 256, 256, x - r.r, y - r.r, r.r * 2, r.r * 2);
           }
         }
-        if (hydGaz) {                                // HYD4b — LE NUAGE DE GAZ : le voile VERT
-          ctx.globalAlpha = 0.15;                    // translucide DANS l'anneau (l'onde PAIE)
-          ctx.fillStyle = HYD_GAZ_COL;               // '#5ad63e' — 'lighter' déjà posé ICI
-          ctx.beginPath(); ctx.arc(x, y, Math.max(0, r.r - r.w * 1.5), 0, Math.PI * 2); ctx.fill();
-          const gsrc = vfxTint('shockwave-ring', HYD_GAZ_COL); // …TEINTE vert, cuit UNE FOIS (cache)
-          if (gsrc) {                                // DIAMÈTRE = 2 × r.r — en 'lighter' (école CHI11/ECL2)
-            ctx.globalAlpha = 0.85;
-            ctx.drawImage(gsrc, 0, 0, 256, 256, x - r.r, y - r.r, r.r * 2, r.r * 2);
+        if (hydGaz) {                                // HYD4b+ — LE NUAGE DE GAZ TOXIQUE, VOLUMÉTRIQUE :
+          // FINI le sprite 256 px étiré (pixelisé). Tout en DÉGRADÉS RADIAUX
+          // (indépendants de la résolution) : une COURONNE dense qui glow + des
+          // BOUFFÉES organiques le long de l'anneau qui respirent — en 'lighter'
+          // déjà posé ICI (gaz acide lumineux). Angles STABLES (indice i + p).
+          const edge = Math.max(1, r.r), ww = Math.max(6, r.w);
+          const crown = ctx.createRadialGradient(x, y, Math.max(0, edge - ww * 2.4), x, y, edge + ww * 1.3);
+          crown.addColorStop(0.0, 'rgba(90,214,62,0)');
+          crown.addColorStop(0.55, 'rgba(90,214,62,0.1)');
+          crown.addColorStop(0.82, 'rgba(120,230,90,0.32)');
+          crown.addColorStop(0.93, 'rgba(184,255,77,0.48)'); // le LIME du front (DA acide)
+          crown.addColorStop(1.0, 'rgba(90,214,62,0)');
+          ctx.globalAlpha = 0.9 * (1 - r.r / r.rMax) + 0.35;  // le nuage s'estompe EN grandissant
+          ctx.fillStyle = crown;
+          ctx.beginPath(); ctx.arc(x, y, edge + ww * 1.3, 0, Math.PI * 2); ctx.fill();
+          for (let p = 0; p < 10; p++) {             // LES BOUFFÉES : petits blobs à dégradé, répartis (angle d'or)
+            const ang = p * 2.3999632 + this.time * 0.25 + i * 1.7;
+            const jr = edge + Math.sin(this.time * 1.6 + p) * ww * 0.6;
+            const bx = x + Math.cos(ang) * jr, by = y + Math.sin(ang) * jr;
+            const br = ww * (1.15 + 0.5 * Math.sin(this.time * 2 + p * 1.3));
+            const puff = ctx.createRadialGradient(bx, by, 0, bx, by, br);
+            puff.addColorStop(0, 'rgba(158,242,108,0.32)');
+            puff.addColorStop(0.5, 'rgba(90,214,62,0.16)');
+            puff.addColorStop(1, 'rgba(90,214,62,0)');
+            ctx.globalAlpha = (0.55 * (1 - r.r / r.rMax) + 0.3);
+            ctx.fillStyle = puff;
+            ctx.beginPath(); ctx.arc(bx, by, br, 0, Math.PI * 2); ctx.fill();
           }
         }
         if (matPr) {                                // MAT1b — LE PULSE DE RUCHE : l'onde EN SPRITE…
@@ -7853,6 +7941,10 @@ export class Boss {
    *  avec le cône et d'où partent les tirs. Écrit this.chiMX / chiMY — la
    *  MÊME ondulette que le dessin (la morsure SUIT la tête). Zéro allocation. */
   chiMouth(i) {
+    if (C3DW && this.kind === 'chimere') { // C3DW — la gueule RÉELLE de la tête 3D (0 lion · 1 serpent · 2 bouc)
+      const mo = getChimere3DMouth(i);
+      if (mo) { this.chiMX = mo.x; this.chiMY = mo.y; return; }
+    }
     const h = this.chi[i];
     this.chiMX = this.x + h.fx * this.t.w + Math.sin(this.time * 2.1 + i * 2.4) * 2;
     this.chiMY = this.y + h.fy * this.t.h + Math.cos(this.time * 1.7 + i * 1.9) * 2;
@@ -8162,9 +8254,10 @@ export class Boss {
     const pal = BOSS_DA.chimere.pal; // rouge sang ['#d43a2f'] + or ['#ffcf5c', '#e8b23a']
     const S = this.t.w;              // 100 — l'unité de la coque
     const tD = this.time;
+    const c3dw = C3DW && chimere3DReady(); // C3DW — en vraie 3D, têtes/cœur/anneau 2D muets ; seules les attaques restent (ré-ancrées sur les gueules 3D)
 
     if (this.phaseN < 3) {
-      for (let i = 0; i < CHI_HEADS; i++) { const h = this.chi[i];
+      if (!c3dw) for (let i = 0; i < CHI_HEADS; i++) { const h = this.chi[i];
         if (h.dead) continue; // BREAKÉE ou repliée — AUCUNE souche (CHI5) : les cous portent la présence
         const armT = this.chiArm[i], atkT = this.chiAtkH[i];
         const hot = armT > 0 || atkT > 0; // ELLE S'ARME ou ATTAQUE — VULNÉRABLE ×2 (la règle CHI6)
@@ -8286,7 +8379,7 @@ export class Boss {
       if (this.chiAtkH[0] > 0) { this.chiMouth(0); this.chiDrawCone(ctx, this.chiMX - this.x, this.chiMY - this.y); }
       if (this.chiAtkH[2] > 0) { this.chiMouth(2); this.chiDrawBolt(ctx, this.chiMX - this.x, this.chiMY - this.y); }
       this.chiDrawZones(ctx);
-    } else {
+    } else if (!c3dw) {
       // ——— PHASE 3 (la surprise) : LE CŒUR À NU, QUI BAT. Il gonfle au rythme
       // d'un battement DOUBLE (deux sinus) — seul, AU CENTRE du corps ENTIER
       // (CHI1 : la scission est abandonnée — BX3 « il ne reste que le CŒUR »).
@@ -8326,7 +8419,7 @@ export class Boss {
 
     // ——— LE LISÉRÉ DE PUNITION : pendant la fenêtre ouverte (cadre X26), un
     // anneau DORÉ entoure la bête — le ×2 se lit SANS label.
-    if (this.openState === 2) {
+    if (this.openState === 2 && !c3dw) { // C3DW — pas de « rond » 2D autour de la 3D (le cœur 3D s'embrase à la place)
       ctx.strokeStyle = pal[1]; ctx.lineWidth = 3;
       ctx.globalAlpha = 0.5 + 0.4 * Math.sin(tD * 10);
       ctx.beginPath(); ctx.arc(0, 0, S * 0.62 + 16, 0, Math.PI * 2); ctx.stroke();
@@ -8362,7 +8455,11 @@ export class Boss {
       else if (k < 0.85) f = 3;                        // PLEINE — la zone qui tue, VISIBLE
       else if (k < 0.93) f = 4;
       else f = 5;                                      // retombée
-      const wob = f === 3 ? 1 + 0.04 * Math.sin(this.time * 30) : 1; // la tenue RESPIRE
+      const wob = f === 3 ? 1 + 0.06 * Math.sin(this.time * 30) + 0.03 * Math.sin(this.time * 71) : 1; // la tenue RESPIRE (2 fréquences = turbulence)
+      // CHI — FEU PLUS NATUREL : scintillement irrégulier (alpha) + pulsation de
+      // LONGUEUR (la flamme lèche, jamais figée). Appliqués sous la tenue (f===3).
+      const flick = f === 3 ? 0.80 + 0.20 * (0.5 + 0.5 * Math.sin(this.time * 44 + Math.sin(this.time * 19) * 2)) : 1;
+      const lenK = f === 3 ? 1 + 0.06 * Math.sin(this.time * 26 + 0.7) : 1; // la LONGUEUR pulse
       ctx.save();                                      // ——— le rappel de la zone EXACTE (sous le sprite)
       ctx.translate(mx, my); ctx.rotate(this.chiAim[0]); // direction FIGÉE au tir — +x = l'axe du cône
       ctx.beginPath();
@@ -8378,10 +8475,14 @@ export class Boss {
       ctx.save();                                      // ——— la flamme, APEX sur la gueule
       ctx.translate(mx, my); ctx.rotate(this.chiAim[0] - Math.PI / 2); // l'image jaillit vers LE BAS
       ctx.scale(((2 * CHI_CONE_LEN * Math.tan(CHI_CONE_A)) / 256) * wob, // largeur → l'ouverture (wob = tenue)
-        CHI_CONE_LEN / 231);                           // Y : le bout VISIBLE (231 px) = CHI_CONE_LEN
+        (CHI_CONE_LEN / 231) * lenK);                  // Y : le bout VISIBLE (231 px) = CHI_CONE_LEN (pulse lenK)
       ctx.globalCompositeOperation = 'lighter';        // additif — le souffle BRÛLE
-      ctx.globalAlpha = env;                           // entrée/sortie du souffle
+      ctx.globalAlpha = env * flick;                   // entrée/sortie du souffle × scintillement
       ctx.drawImage(coneImg, f * 256, 0, 256, 256, -128, 0, 256, 256);
+      if (f === 3) {                                   // un CŒUR chaud qui relèche près de la gueule (plus brillant, plus court)
+        ctx.globalAlpha = env * (0.30 + 0.25 * (flick - 0.8) / 0.2);
+        ctx.drawImage(coneImg, f * 256, 0, 256, 148, -128 * 0.82, 0, 256 * 0.82, 148);
+      }
       ctx.restore(); // UN seul pair — 'lighter' + alpha remontés d'un coup
       return;
     }
@@ -8424,20 +8525,59 @@ export class Boss {
     const ll = Math.hypot(dx, dy) || 1;
     const ux = dx / ll, uy = dy / ll;                   // l'axe de la décharge
     const px = -uy, py = ux;                            // sa normale (les zigzags dessus)
-    const env = Math.min(1, this.chiAtkH[2] / (CHI_BOLT_T * 0.5)); // elle S'ÉTEINT en finissant
+    let env = Math.min(1, this.chiAtkH[2] / (CHI_BOLT_T * 0.5)); // elle S'ÉTEINT en finissant
+    // FOUDRE NATURELLE : canal FRACTAL (zigzag grossier chiZo interpolé + jitter
+    // fin tapé aux bouts) + SCINTILLEMENT (strobe) + 2 EMBRANCHEMENTS qui fuient.
+    const seed = this.chiZigN + 1;                       // change à chaque recalcul (chiBoltTick) → le trait GRONDE
+    let fh = Math.sin(this.time * 91.7 + seed * 9.13) * 43758.5453; fh -= Math.floor(fh);
+    env *= 0.70 + 0.30 * fh;                             // il VACILLE comme une vraie décharge
+    for (let i = 0; i <= CHI_BOLT_SEG; i++) {            // le canal, cuit dans chiBX/Y (module, zéro alloc)
+      const q = i / CHI_BOLT_SEG;
+      const fz = q * (CHI_ZIG_N - 1), i0 = fz | 0, fr0 = fz - i0; // zigzag GROSSIER interpolé
+      const coarse = this.chiZo[i0] + (this.chiZo[Math.min(CHI_ZIG_N - 1, i0 + 1)] - this.chiZo[i0]) * fr0;
+      let h = Math.sin(i * 12.9898 + seed * 78.233) * 43758.5453; h -= Math.floor(h);
+      const taper = Math.sin(q * Math.PI);              // 0 aux deux bouts (gueule + bord figé)
+      const off = coarse + (h * 2 - 1) * 10 * taper;    // + micro-cassures fines
+      chiBX[i] = mx + ux * ll * q + px * off;
+      chiBY[i] = my + uy * ll * q + py * off;
+    }
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
-    for (let pass = 0; pass < 2; pass++) {              // 0 : le HALO rouge · 1 : le CŒUR blanc
-      ctx.beginPath(); ctx.moveTo(mx, my);
-      for (let k = 1; k < CHI_ZIG_N; k++) {
-        const q = k / (CHI_ZIG_N - 1);
-        ctx.lineTo(mx + ux * ll * q + px * this.chiZo[k], my + uy * ll * q + py * this.chiZo[k]);
+    ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+    for (let pass = 0; pass < 3; pass++) {               // 0 lueur braise · 1 cœur orange · 2 noyau blanc-bleu
+      ctx.beginPath(); ctx.moveTo(chiBX[0], chiBY[0]);
+      for (let i = 1; i <= CHI_BOLT_SEG; i++) ctx.lineTo(chiBX[i], chiBY[i]);
+      if (pass === 0) {                                  // le HALO large (DA braise) — flou
+        ctx.strokeStyle = '#ff5a3c'; ctx.lineWidth = CHI_BOLT_W * 1.7;
+        ctx.shadowColor = '#ff6a3c'; ctx.shadowBlur = 20; ctx.globalAlpha = 0.30 * env;
+      } else if (pass === 1) {                           // le cœur chaud orange
+        ctx.strokeStyle = '#ffc074'; ctx.lineWidth = CHI_BOLT_W * 0.52;
+        ctx.shadowColor = '#ffa048'; ctx.shadowBlur = 9; ctx.globalAlpha = 0.70 * env;
+      } else {                                           // le NOYAU incandescent blanc-bleu
+        ctx.strokeStyle = '#eaf3ff'; ctx.lineWidth = 2.6;
+        ctx.shadowColor = '#cfe6ff'; ctx.shadowBlur = 4; ctx.globalAlpha = 0.98 * env;
       }
-      if (pass === 0) { ctx.strokeStyle = '#e04a34'; ctx.lineWidth = CHI_BOLT_W; ctx.globalAlpha = 0.5 * env; }
-      else { ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 3.5; ctx.globalAlpha = 0.95 * env; }
       ctx.stroke();
     }
-    ctx.restore(); // UN seul pair — halo + cœur + 'lighter' avalés d'un coup
+    ctx.shadowBlur = 0;
+    // ——— 2 EMBRANCHEMENTS : ils FUIENT du canal, 4 cassures, s'éteignent court.
+    for (let b = 0; b < 2; b++) {
+      const ni = b === 0 ? (CHI_BOLT_SEG * 0.36) | 0 : (CHI_BOLT_SEG * 0.63) | 0;
+      const sgn = b === 0 ? 1 : -1;                      // un à droite, un à gauche
+      const bl = ll * (0.26 + 0.1 * b);                  // sa longueur
+      let bx = chiBX[ni], by = chiBY[ni];
+      ctx.beginPath(); ctx.moveTo(bx, by);
+      for (let s = 1; s <= 4; s++) {                     // il veer : 0,6 normale + l'axe, + cassures
+        const qq = s / 4;
+        let hh = Math.sin((ni + s) * 7.73 + seed * 3.1) * 43758.5453; hh -= Math.floor(hh);
+        const w = 1 - qq;                                // il S'AFFINE en fuyant
+        bx = chiBX[ni] + (ux * 0.55 + px * sgn * 0.85) * bl * qq + px * (hh * 2 - 1) * 14 * w;
+        by = chiBY[ni] + (uy * 0.55 + py * sgn * 0.85) * bl * qq + py * (hh * 2 - 1) * 14 * w;
+        ctx.lineTo(bx, by);
+      }
+      ctx.strokeStyle = '#ffd3a0'; ctx.lineWidth = 2.2; ctx.globalAlpha = 0.55 * env; ctx.stroke();
+    }
+    ctx.restore(); // UN seul pair — tout avalé d'un coup
   }
 
   /** CHI6 — GLOBES ET FLAQUES (coordonnées LOCALES — les positions MONDE sont
@@ -9099,7 +9239,119 @@ export class Boss {
     const hyF = hyd3dOn ? this.hyd3F : 0;
     const hyd3d = hyF >= 1;
     const hyA = 1 - hyF;
-    if (hyF > 0) this.drawHydra3D(ctx); // coordonnées MONDE — AVANT le translate du corps
+    // H3DW — VRAIE 3D TEMPS RÉEL : si `?h3d`, on rend la créature glTF (WebGL
+    // hors-écran) et on la drawImage ICI (coordonnées MONDE, avant le translate
+    // du corps). Le corps + têtes 2D se TAISENT (h3dwDraw). Init paresseuse.
+    const h3dw = H3DW && this.kind === 'hydre';
+    if (h3dw) initHydre3D();
+    const h3dwDraw = h3dw && hydre3DReady();
+    if (h3dwDraw) {
+      // H3DW — PILOTE L'ACTION 3D depuis l'état du boss (mêmes actions que la 2D) :
+      // cabrage/fenêtre → rear · gros souffle → breath · crachat/salve → spit ·
+      // une tête qui plonge → bite · sinon idle. No-op si le glb n'est pas riggé.
+      let act = 'idle', lungeX = 0, lungeY = 0, bSide = -1, bSX = 0, bSY = 0, bStr = 0;
+      if (this.hydCabTele > 0 || this.openState === 2) act = 'rear';
+      else if (this.hydBwSt > 0) act = 'breath';
+      else if (this.hydCrSt > 0 || this.hydCrFT > 0 || this.hydSvSt > 0) act = 'spit';
+      else {
+        // MORSURE : CHAQUE tête joue SON clip (gauche/centre/droite) et ALLONGE son
+        // cou vers la position RÉELLE de sa gueule (base + bdx/bdy, qui vise le
+        // vaisseau jusqu'en bas de l'écran) → elle l'atteint N'IMPORTE OÙ. Le corps
+        // ne fait qu'un léger lean (le cou fait le gros du chemin, neck-reach module).
+        for (let i = 0; i < this.heads.length; i++) {
+          const h = this.heads[i];
+          if (h.alive && h.bitePh >= 2) {
+            act = i === 0 ? 'bite_l' : i === 2 ? 'bite_r' : 'bite'; // repli sur 'bite' tant que les variantes ne sont pas dans le glb
+            const str = h.bitePh === 2 ? 1 - Math.max(0, h.biteT) / HYD_BITE_HIT // monte
+              : h.bitePh === 3 ? 1                                                // tenue
+              : Math.max(0, h.biteT) / HYD_BITE_BACK;                             // rentre
+            const hb = this.hydHeadBase(i);
+            bSide = i; bSX = hb.x + h.bdx; bSY = hb.y + h.bdy; bStr = str; // la gueule vise CE point écran
+            lungeX = h.bdx * 0.12; lungeY = h.bdy * 0.12;                       // léger lean du corps
+            break;
+          }
+        }
+      }
+      setHydre3DClip(act);
+      setHydre3DExposed(this.openState === 2); // POINT FAIBLE EXPOSÉ → le cœur 3D s'embrase + bat plus fort (centré sur le cœur, par construction)
+      setHydre3DBite(bSide, bSX, bSY, bStr);
+      const pxH = this.t.h * 1.95;                // RÉDUITE encore (2.3→1.95, jugée trop grosse)
+      renderHydre3D(this.x + lungeX, this.y - this.t.h * 0.42 + lungeY, pxH, this.time); // + LUNGE vers le vaisseau pendant la morsure
+      const cv = getHydre3DCanvas();
+      if (cv && !NO3D) ctx.drawImage(cv, 0, 0, W, H);
+    } else if (hyF > 0 && !h3dw) this.drawHydra3D(ctx); // coordonnées MONDE — AVANT le translate du corps
+
+    // C3DW — APERÇU CHIMÈRE 3D (derrière ?c3d) : on rend la créature glTF (lion
+    // or · serpent vert · bouc rouge DISTINCTS) et on la drawImage ICI (monde,
+    // avant le translate). Les têtes/corps/cœur 2D se TAISENT (drawChimere gardé
+    // par c3dw), les attaques naissent des VRAIES gueules 3D (chiMouth → mouths).
+    const c3dw = C3DW && this.kind === 'chimere';
+    if (c3dw) initChimere3D();
+    const c3dwDraw = c3dw && chimere3DReady();
+    if (c3dwDraw) {
+      let act = 'idle';
+      if (this.phaseN >= 3) act = 'core';                       // cœur à nu
+      else if (this.chiAtkH[0] > 0) act = 'fire_lion';          // le LION souffle
+      else if (this.chiAtkH[2] > 0) act = 'bolt_bouc';          // le BOUC décharge
+      else if (this.chiAtkH[1] > 0) act = 'spit_serp';          // le SERPENT crache
+      else if (this.chiArm[0] > 0 || this.chiArm[1] > 0 || this.chiArm[2] > 0) act = 'rear'; // une tête s'ARME
+      setChimere3DClip(act);
+      setChimere3DExposed(this.openState === 2 || this.phaseN >= 3);
+      const pxH = this.t.h * 2.05;                              // à affiner au goût (preview)
+      renderChimere3D(this.x, this.y - this.t.h * 0.3, pxH, this.time);
+      const cv = getChimere3DCanvas();
+      if (cv && !NO3D) ctx.drawImage(cv, 0, 0, W, H);
+    }
+
+    // MAT3DW — MATRIARCHA 3D (reine-ruche) : rendue ici et drawImage, la DA 2D
+    // (drawMatriarcha + cœur générique) se TAIT quand la vraie 3D tient.
+    const m3dw = MAT3DW && this.kind === 'matriarcha';
+    if (m3dw) initMatriarcha3D();
+    const m3dwDraw = m3dw && matriarcha3DReady();
+    if (m3dwDraw) {
+      let act = 'idle';
+      if (this.phaseN >= 3 || this.openState === 2) act = 'core';   // couvain/cœur à nu
+      else if (this.matGoldTele > 0) act = 'frenzy';                // charge dorée (télégraphe)
+      setMatriarcha3DClip(act);
+      setMatriarcha3DExposed(this.openState === 2 || this.phaseN >= 3);
+      const pxH = this.t.h * 2.2;
+      renderMatriarcha3D(this.x, this.y - this.t.h * 0.1, pxH, this.time);
+      const cvm = getMatriarcha3DCanvas();
+      if (cvm && !NO3D) ctx.drawImage(cvm, 0, 0, W, H);
+    }
+
+    // B3DW — BOSS 3D GÉNÉRIQUE (Prisme/Éclipse/Tisserand/Architecte) : rendu ici,
+    // drawImage, et la COQUE 2D du corps se TAIT (hide2DBody). Les overlays de
+    // jeu (toiles, facettes/laser, soleil/lune, murs) restent dessinés par-dessus.
+    const b3dw = B3DW && boss3DHasModel(this.kind) && this.kind !== 'monolith';
+    if (b3dw) initBoss3D(this.kind);
+    const b3dwDraw = b3dw && boss3DReady(this.kind);
+    if (b3dwDraw) {
+      const exposed = this.openState === 2 || this.phaseN >= 3;
+      setBoss3DClip(this.kind, exposed ? 'core' : 'idle');
+      setBoss3DExposed(this.kind, exposed);
+      const pxH = this.t.h * (BOSS3D_SCALE[this.kind] || 2.2);
+      renderBoss3D(this.kind, this.x, this.y - this.t.h * (BOSS3D_YOFF[this.kind] || 0.05), pxH, this.time);
+      const cvb = getBoss3DCanvas();
+      if (cvb && !NO3D) ctx.drawImage(cvb, 0, 0, W, H);
+    }
+
+    // B3DW — LE MONOLITHE (mur) : même module 3D mais CALÉ sur la bande pleine
+    // largeur (pas centré sur this.x). Son bord bas suit monoBandY (+ monoCOff
+    // pour l'écrasement). Échelle = largeur de l'écran (modèle large 4,74:3).
+    const mono3dw = B3DW && this.kind === 'monolith';
+    if (mono3dw) initBoss3D('monolith');
+    const mono3dwDraw = mono3dw && boss3DReady('monolith');
+    if (mono3dwDraw) {
+      const exposed = this.openState === 2 || this.phaseN >= 3;
+      setBoss3DClip('monolith', exposed ? 'core' : 'idle');
+      setBoss3DExposed('monolith', exposed);
+      const wallBot = (this.monoBandY || MONO_WALL_H) + (this.monoCOff || 0);
+      const pxH = W / 1.58;                           // le modèle (4,74 × 3) rempli en LARGEUR
+      renderBoss3D('monolith', W / 2, wallBot - pxH * 0.5, pxH, this.time);
+      const cvo = getBoss3DCanvas();
+      if (cvo && !NO3D) ctx.drawImage(cvo, 0, 0, W, H);
+    }
 
     // UN SEUL save/restore pour la coque et le cœur : chaque rotation est
     // appliquée pour son drawImage puis DÉFAITE par la rotation inverse — le
@@ -9112,7 +9364,7 @@ export class Boss {
     // BX2 — LA DA DE LA MATRIARCHE : abdomen pulsant, membranes, annonces de
     // ponte et œufs AU SOL. Coordonnées locales aussi — les offset -this.x/-this.y
     // ramènent chaque point monde dans le repère du boss.
-    if (this.kind === 'matriarcha') this.drawMatriarcha(ctx);
+    if (this.kind === 'matriarcha' && !m3dwDraw) this.drawMatriarcha(ctx); // MAT3DW — muette si la vraie 3D tient (2D de secours sinon)
     // BX3 — LA DA DE LA CHIMÈRE : trois têtes et le CŒUR qui bat (CHI5 : la
     // crinière est morte — les cous CHI2 portent sa place). Coordonnées locales
     // aussi ; la coque cuite se dessine AU-DESSUS (les cous en ressortent — et
@@ -9535,7 +9787,8 @@ export class Boss {
     // CŒUR ») — le corps se dessine UNE SEULE FOIS, ancré sur this.x/this.y.
     const o = s.outer;
     ctx.save();
-    if (art) {
+    if (b3dwDraw || mono3dwDraw) { /* B3DW — la 3D PORTE le corps (créature OU mur du Monolithe) : la coque/MUR 2D NE SE DESSINE PAS (2D de secours si ?no3d) */ }
+    else if (art) {
       // ——— BXA : LE VRAI VISAGE DESSINÉ (déclinaison de l'ère CUIT —
       // néon nue · holo chromatique · réel avec son ombre portée). Les
       // mécaniques BX1-BX8 se peignent PAR-DESSUS, comme les coques.
@@ -9568,7 +9821,7 @@ export class Boss {
         }
       } else {
         const br = Math.sin(this.spin) * 0.05; // le corps RESPIRE — même oscillation que l'Hydre ; l'image reste DROITE
-        const hfa = this.kind === 'hydre' ? hyA : 1; // H3D2 — en fondu, l'image du corps (et ses tourelles) S'EFFACE
+        const hfa = this.kind === 'hydre' ? (h3dw ? 0 : hyA) : ((this.kind === 'chimere' && c3dw) || (this.kind === 'matriarcha' && m3dwDraw) ? 0 : 1); // H3D2/H3DW/MAT3DW — la coque 2D NE SE DESSINE PAS quand la vraie 3D tient
         ctx.rotate(br);
         const ax = -(art.bw / 2 + art.pad), ay = -(art.bh / 2 + art.pad);
         ctx.globalAlpha = hfa;
@@ -9582,7 +9835,7 @@ export class Boss {
         } else if (hfa !== 1) ctx.globalAlpha = 1; // H3D2 — le fondu a posé l'alpha : il RETOMBE à 1
         ctx.rotate(-br); // → 0 : le monde se redresse comme partout ici
       }
-    } else if (ebs) {
+    } else if (ebs && !(this.kind === 'hydre' && h3dw)) { // H3DW — l'Hydre réaliste NE DESSINE PAS sa coque 2D : la vraie 3D tient
       // X18b — LE BOSS RÉALISTE : l'image Cuite de la vague, UNE pièce — le
       // corps est ENTIER (CHI1 : plus de scission). Un blit, zéro path.
       // X16k — LE GEL DISCRET : la teinte bleu glacier PROPORTIONNELLE à la
@@ -9592,11 +9845,13 @@ export class Boss {
       ctx.drawImage(bossBlit(ctx, gel ?? ebs.n, ebs.S, this.kind + ':e' + ft, (ebs.key || '') + '|' + ft), -ebs.S / 2, -ebs.S / 2, ebs.S, ebs.S);
     } else if (t.shape === 'double-triangle') {
       // Chimère : deux triangles en contre-rotation (chemin florentin mouvant).
-      ctx.rotate(this.spin); //             → +spin
-      ctx.drawImage(bossBlit(ctx, o.img, o.S, this.kind + ':o', 'n'), -o.S / 2, -o.S / 2, o.S, o.S);
-      ctx.rotate(Math.PI - this.spin * 2); // → −spin + π : la contre-rotation
-      ctx.drawImage(bossBlit(ctx, o.img, o.S, this.kind + ':o', 'n'), -o.S / 2, -o.S / 2, o.S, o.S);
-      ctx.rotate(this.spin - Math.PI); //    → 0 : le cœur se dessine droit
+      if (!c3dw) { // C3DW — en vraie 3D, pas de coque géométrique 2D (la créature tient)
+        ctx.rotate(this.spin); //             → +spin
+        ctx.drawImage(bossBlit(ctx, o.img, o.S, this.kind + ':o', 'n'), -o.S / 2, -o.S / 2, o.S, o.S);
+        ctx.rotate(Math.PI - this.spin * 2); // → −spin + π : la contre-rotation
+        ctx.drawImage(bossBlit(ctx, o.img, o.S, this.kind + ':o', 'n'), -o.S / 2, -o.S / 2, o.S, o.S);
+        ctx.rotate(this.spin - Math.PI); //    → 0 : le cœur se dessine droit
+      }
     } else if (t.shape === 'hydre') {
       // X11a — L'HYDRE : le corps RESPIRE (OSCILLATION minuscule) ; les
       // têtes sont dessinées APRÈS la boucle (barres de vie et plaies
@@ -9604,7 +9859,7 @@ export class Boss {
       // H3D1 : sous le drapeau PENDANT la fenêtre, c'est LE SPRITE 3D qui
       // tient (drawHydra3D) — le corps 2D ne se dessine PAS. H3D2 : pendant
       // LE FONDU il se dessine ENCORE, en alpha hyA — jamais de saut brutal.
-      if (hyA > 0) {
+      if (hyA > 0 && !h3dw) { // H3DW : en VRAIE 3D, AUCUNE carapace 2D — ni quand la 3D tient, NI pendant le chargement du glb (sinon « ancienne version » qui saute en 3D)
         const br = Math.sin(this.spin) * 0.05;
         ctx.rotate(br);
         ctx.globalAlpha = hyA;
@@ -9660,7 +9915,7 @@ export class Boss {
     // pattes/ŒIL du Tisserand ni les faux reflets du Prisme : le combat se
     // jouait à l'aveugle (« l'Hydre quasi invincible »). Tout se VOIT.
     if (this.kind === 'tisserand') this.drawWeave(ctx);
-    else if (this.kind === 'hydre' && hyA > 0) { ctx.globalAlpha = hyA; this.drawHydra(ctx, s); ctx.globalAlpha = 1; } // H3D2 : cous + têtes en FONDU (hyA) sous le drapeau ; à hyF = 1, LE SPRITE 3D tient SEUL
+    else if (this.kind === 'hydre' && hyA > 0 && !h3dw) { ctx.globalAlpha = hyA; this.drawHydra(ctx, s); ctx.globalAlpha = 1; } // H3D2 : cous + têtes en FONDU (hyA) sous le drapeau ; à hyF = 1, LE SPRITE 3D tient SEUL · H3DW : muet si la vraie 3D tient
     else if (this.kind === 'prisme') { this.drawFacets(ctx, s); this.drawPrRefraction(ctx); this.drawPrAnneau(ctx); this.drawPrSpirale(ctx); } // PRI1a : facettes + LA RÈGLE · PRI1b : rayon réfracté · PRI1c : traînées d'éclats + laser spirale
     // BX8 — L'ÉCLIPSE sous le RÉALISTE : le soleil noir (couronne d'or centrée
     // AUTOUR du disque sombre) se REJOUET par-dessus la coque — la reward vit
@@ -9693,6 +9948,7 @@ export class Boss {
     // UNIQUE, le cœur redevient CENTRÉ (coreOffX = 0 ; la reward suit la coque).
     if (hyA > 0) { // H3D2 — le cœur 2D se TAIT en fondu (alpha hyA) ; à hyF = 1, LE SPRITE 3D le PORTE
     ctx.globalAlpha = hyA;
+    if (h3dw || c3dwDraw || m3dwDraw || b3dwDraw) { /* 3D TEMPS RÉEL : le CŒUR 3D (WebGL, battant + embrasé quand exposé) PORTE le point faible — l'overlay 2D est SUPPRIMÉ : il était dessiné au centre LOGIQUE (this.x,this.y), donc SOUS le modèle 3D → « lumière pas centrée » + anneau décalé */ } else { // 2D de secours (?no3d) : cœur générique
     if (this.coreOffX !== 0) ctx.translate(this.coreOffX, 0);
     const acc = this.accent;
     const pulse = 1 + Math.sin(this.time * 4) * 0.12;
@@ -9723,6 +9979,7 @@ export class Boss {
     }
     if (ecl2) ctx.globalAlpha = 1; // l'alpha ne descend PAS PLUS LOIN (halo, anneaux d'état)
     if (this.coreOffX !== 0) ctx.translate(-this.coreOffX, 0); // le cœur revient : les anneaux d'état (ci-dessous) restent AU CENTRE du corps
+    } // fin else : cœur générique (non-h3d)
     } // FIN du garde H3D2 — cercle du cœur + noyau d'énergie : en fondu (hyA), plein 2D sinon
     ctx.globalAlpha = 1; // le fondu a posé l'alpha : il RETOMBE à 1 pour la suite (halo, anneaux d'état)
 
@@ -9742,7 +9999,7 @@ export class Boss {
     }
 
     // T4 — INTANGIBLE (transition de phase) : anneau pointillé qui tourne vite.
-    if (this.invulnT > 0) {
+    if (this.invulnT > 0 && !h3dw && !c3dw && !m3dw && !b3dw && !mono3dw) { // H3DW — PAS de rond 2D autour de l'Hydre 3D (centré sur le centre LOGIQUE, décalé du modèle → « rond bizarre »)
       ctx.globalAlpha = 0.5 + Math.sin(this.time * 26) * 0.3;
       ctx.strokeStyle = this.accent;
       ctx.shadowBlur = 0; // pas de blur : la brièveté suffit
@@ -9758,7 +10015,7 @@ export class Boss {
 
     // BO1b — ANNEAU BLANC PULSANT : l'invulnérabilité de la BARRE VIDÉE se lit
     // AUSSI (blanc pur, rayon qui respire — distinct de l'anneau pointillé d'accent).
-    if (this.whiteRingT > 0) {
+    if (this.whiteRingT > 0 && !h3dw && !c3dw && !m3dw && !b3dw && !mono3dw) { // H3DW — supprimé pour l'Hydre 3D (rond décalé du modèle)
       const RR = t.size / 2 + 16 + Math.sin(this.time * 7) * 4; // le rayon RESPIRE — l'anneau pulsant
       ctx.globalAlpha = 0.55 + Math.sin(this.time * 26) * 0.3;
       ctx.strokeStyle = '#fff';
@@ -9771,7 +10028,7 @@ export class Boss {
     }
 
     // T4 — ONDE DE CHOC de transition : un anneau qui jaillit puis meurt.
-    if (this.burstT > 0) {
+    if (this.burstT > 0 && !h3dw && !c3dw && !m3dw && !b3dw && !mono3dw) { // H3DW — supprimé pour l'Hydre 3D (rond décalé du modèle)
       const f = this.burstT / SHOCK_T; // 1 → 0 : l'onde s'éteint
       ctx.globalAlpha = f;
       ctx.strokeStyle = this.accent;
@@ -9785,7 +10042,7 @@ export class Boss {
     }
 
     // Impact : anneau blanc qui éclot puis meurt — SANS flou (la brièveté suffit).
-    if (this.flash > 0) {
+    if (this.flash > 0 && !h3dw && !c3dw && !m3dw && !b3dw && !mono3dw) { // H3DW — le « rond qui reste » sur chaque coup : SUPPRIMÉ pour l'Hydre 3D (centré sur le centre logique, décalé sous le modèle → bizarre ; la morsure/flash se lit sur la créature elle-même)
       ctx.globalAlpha = Math.min(1, this.flash / 0.09);
       ctx.shadowBlur = 0;
       ctx.strokeStyle = '#ffffff';
@@ -10090,6 +10347,56 @@ export class Boss {
    *  translate du corps. H3D2 : LE SPRITE MONTE EN ALPHA (this.hyd3F — le
    *  fondu croisé animate en update()) ; le corps 2D descend en pendant.
    *  La cellule reste un blit — le halo est UN dégradé radial, pas un sprite. */
+  /** H3DW — LE CŒUR TOXIQUE (mode WebGL 3D) : remplace le cœur générique
+   *  (cercle pointillé + noyau d'accent) qui DÉNOTE sur la créature sculptée.
+   *  Un cœur ORGANIQUE qui colle à la DA de la Ruche : noyau en fusion lime,
+   *  halo radial vert→turquoise, bulles toxiques qui montent, anneau ×3 quand
+   *  la fenêtre est OUVERTE (openState 2). Coordonnées LOCALES (0,0 = corps). */
+  drawHydreToxicCore(ctx) {
+    const t = this.time;
+    const big = this.openState === 2;                 // LA FENÊTRE : cœur exposé ×3
+    // HORS fenêtre : juste un SUINTEMENT toxique DISCRET dans le creux de chair
+    // (le modèle 3D n'a plus de gemme — on ne RAJOUTE pas une forme géométrique
+    // vive). PENDANT la fenêtre : il S'EMBRASE pour que « frappe le cœur » SE LISE.
+    const I = big ? 1 : 0.32;                          // intensité — faible au repos
+    const r = this.coreR * (big ? 1.3 : 0.85);         // contenu DANS le creux au repos
+    const pu = 0.6 + 0.4 * Math.sin(t * (big ? 12 : 4));
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    // suintement radial organique : lime → vert → turquoise → transparent
+    const g = ctx.createRadialGradient(0, 0, 0, 0, 0, r * 2.1);
+    g.addColorStop(0, 'rgba(176,240,110,' + (0.5 * pu * I).toFixed(3) + ')');
+    g.addColorStop(0.4, 'rgba(96,200,70,' + (0.34 * pu * I).toFixed(3) + ')');
+    g.addColorStop(0.75, 'rgba(38,200,180,' + (0.16 * pu * I).toFixed(3) + ')');
+    g.addColorStop(1, 'rgba(38,200,180,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(0, 0, r * 2.1, 0, Math.PI * 2); ctx.fill();
+    // bulles toxiques qui sourdent (organique, jamais une forme nette)
+    for (let i = 0; i < 6; i++) {
+      const ph = t * 1.2 + i * 1.7;
+      const bx = Math.sin(ph * 0.8 + i * 2) * r * 0.7;
+      const by = r * 0.85 - ((t * 24 + i * 40) % (r * 2));
+      const br = (1.4 + (i % 3) * 1.1) * (0.8 + 0.3 * Math.sin(ph));
+      ctx.fillStyle = 'rgba(176,240,110,' + (0.28 * pu * I).toFixed(3) + ')';
+      ctx.beginPath(); ctx.arc(bx, by, br, 0, Math.PI * 2); ctx.fill();
+    }
+    // noyau en fusion — NET et vif SEULEMENT quand la fenêtre est ouverte
+    const gc = ctx.createRadialGradient(0, 0, 0, 0, 0, r * 0.65);
+    gc.addColorStop(0, 'rgba(235,255,205,' + ((big ? 0.9 : 0.4) * pu).toFixed(3) + ')');
+    gc.addColorStop(0.6, 'rgba(176,240,110,' + ((big ? 0.6 : 0.22) * pu).toFixed(3) + ')');
+    gc.addColorStop(1, 'rgba(96,200,70,0)');
+    ctx.fillStyle = gc;
+    ctx.beginPath(); ctx.arc(0, 0, r * 0.65, 0, Math.PI * 2); ctx.fill();
+    // anneau ×3 — la fenêtre vulnérable SE LIT (seulement quand OUVERT)
+    if (big) {
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.strokeStyle = 'rgba(198,255,120,' + (0.5 + 0.4 * Math.sin(t * 12)).toFixed(3) + ')';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(0, 0, r * 1.8, 0, Math.PI * 2); ctx.stroke();
+    }
+    ctx.restore();
+  }
+
   drawHydra3D(ctx) {
     // H3D4 — LE CABRAGE EN SPRITE : pendant le TÉLÉGRAPHE (hydCabTele > 0) et
     // si la planche est là, c'est `hydre-cabrage` qui tient — MÊME pivot
@@ -10133,7 +10440,7 @@ export class Boss {
     let biteSet = 0;                                          // L = bit 0 · C = bit 1 · R = bit 2
     for (let i = 0; i < this.heads.length; i++) {
       const h = this.heads[i];
-      if (h.alive && h.bitePh >= 1) biteSet |= 1 << i;
+      if (h.alive && h.bitePh >= 2) biteSet |= 1 << i;         // H3D17 — le corps ne PERD la tête qu'à la FRAPPE (ph2) : en VISÉE (1) elle reste dessinée à sa place
     }
     const sansName = biteSet === 1 ? 'hydre-sansL' : biteSet === 2 ? 'hydre-sansC'
       : biteSet === 4 ? 'hydre-sansR' : biteSet === 3 ? 'hydre-sansLC'
@@ -10142,7 +10449,8 @@ export class Boss {
     const im = gaz ? vfxImg('hydre-gaz') : cra ? vfxImg('hydre-crachat')
       : bwA ? vfxImg('hydre-souffle_arm') : bwL ? vfxImg('hydre-souffle_loop')
       : cab ? vfxImg('hydre-cabrage')
-      : rep && (this.openState !== 2 || !vfxReady('hydre-coeur')) ? vfxImg(biteOn ? sansName : 'hydre-repos') // H3D9/H3D10 — LE REPOS PAR DÉFAUT, PRIVÉ des têtes qui mordent (la fenêtre ne bascule sur le cœur que SI sa planche est là)
+      : biteOn ? vfxImg(sansName)               // H3D16 — une tête MORD : le corps SANS elle, MÊME pendant la fenêtre cœur. Sinon hydre-coeur (3 têtes) la REDESSINE sur le corps → la tête mordante en DOUBLE (plainte user). Le halo doré de la fenêtre reste dessiné à part (plus bas).
+      : rep && (this.openState !== 2 || !vfxReady('hydre-coeur')) ? vfxImg('hydre-repos') // H3D9/H3D10 — LE REPOS PAR DÉFAUT (la fenêtre ne bascule sur le cœur que SI sa planche est là)
       : vfxImg('hydre-coeur');                  // la garde ne rattrape jamais une course
     if (!im) return;                  // (AVANT le save : HYD7 — aucun return paresseux entre les deux)
     const A = HYD3D_ANCHOR;
@@ -10198,11 +10506,14 @@ export class Boss {
     // distance rootPivot → GUEULE de CETTE planche/frame × HYD3D_SCALE), borné
     // [0,8 ; 1,25] — au-delà, l'écart RESTE. Et la ROTATION ne porte plus QUE
     // le RESTE borné ex : chaque planche EST DÉJÀ RENDUE à son azimut (H3D13).
-    // Frame : visée → 0-1 · frappe → 2-5 selon la progression · claque
-    // puis tenue → 5, 6 · retour → 7-9. Le fondu hyd3F les PORTE (alpha hérité).
+    // H3D17 — LA PLANCHE N'APPARAÎT QU'À LA FRAPPE (bitePh ≥ 2). Pendant la VISÉE
+    // (bitePh 1) la tête RESTE à sa place sur le corps (planche repos — école
+    // baked) : une tête LATÉRALE ne se dresse plus au centre (plainte « les têtes
+    // se déplacent au centre »). Au moment où elle FONCE (ph2) la planche prend le
+    // relais et joue cabrage (0-2, depuis la pose de repos) → plongée (3-7).
     for (let i = 0; i < this.heads.length; i++) {
       const h = this.heads[i];
-      if (!h.alive || h.bitePh < 1) continue;                  // MORD (bitePh 1 à 4) — sinon RIEN
+      if (!h.alive || h.bitePh < 2) continue;                  // FONCE (bitePh 2 à 4) — la VISÉE (1) reste sur le corps
       let ddx = h.bex, ddy = h.bey;                            // le point VERROUILLÉ (ph ≥ 2)…
       if (h.bitePh < 2 || Math.abs(ddx) + Math.abs(ddy) < 0.01) {
         ddx = h.bdx; ddy = h.bdy;                              // …sinon sa direction COURANTE
@@ -10218,22 +10529,50 @@ export class Boss {
       let ex = az - pl.a;                                       // le RESTE — borné ±15°
       if (ex > HYD3D_BITE_EX) ex = HYD3D_BITE_EX;
       else if (ex < -HYD3D_BITE_EX) ex = -HYD3D_BITE_EX;
+      // H3D17 — la planche DÉMARRE à la FRAPPE (ph2) et joue TOUT le mouvement :
+      // CABRAGE 0-2 (la tête se dresse depuis sa pose de repos — même (0,−83.6)/
+      // socle) → PLONGÉE 3-7 (portée max à 7) ; TENUE 7 puis CLAQUE 8 ; RETRAIT 8-9.
       let bf;                                                   // LA frame de la plongée
-      if (h.bitePh === 1) bf = (1 - Math.max(0, h.biteT) / HYD_BITE_AIM) < 0.5 ? 0 : 1; // VISÉE → 0-1
-      else if (h.bitePh === 2) bf = 2 + Math.min(3, ((1 - Math.max(0, h.biteT) / HYD_BITE_HIT) * 4 | 0)); // FRAPPE → 2-5 selon la progression
-      else if (h.bitePh === 3) bf = h.snapT > 0 ? 5 : 6;        // le CLAQUE (5) puis la TENUE (6)
-      else bf = 7 + Math.min(2, ((1 - Math.max(0, h.biteT) / HYD_BITE_BACK) * 3 | 0)); // RETOUR → 7-9
+      if (h.bitePh === 2) bf = Math.min(7, ((1 - Math.max(0, h.biteT) / HYD_BITE_HIT) * 8 | 0)); // CABRAGE+PLONGÉE → 0-7
+      else if (h.bitePh === 3) bf = h.snapT > 0 ? 8 : 7;        // la TENUE (7) puis le CLAQUE (8)
+      else bf = 8 + Math.min(1, ((1 - Math.max(0, h.biteT) / HYD_BITE_BACK) * 2 | 0)); // RETRAIT → 8-9
       const hbs = this.hydHeadBase(i);                       // rootPivot SUR le SOCLE (H3D9) — lu IMMÉDIATEMENT
       const real = Math.hypot(h.bdx, h.bdy);                   // la tête RÉELLE : base + bdx/bdy
-      let st = real / (((pl.pf && pl.pf[bf]) || HYD3D_BITE_LEN[bf] || 1) * HYD3D_SCALE); // l'étirement pour ATTEINDRE la GUEULE : rootPivot → mouth de CETTE planche/frame (H3D13) ; REPLI neckLen
+      // H3D17 — CABRAGE (frames 0-2) : la planche PORTE la pose dressée → échelle
+      // de REPOS (st = 1), SANS étirement par distance (sinon la tête s'écrase au
+      // socle — c'était le « pop »). La PLONGÉE (frames ≥ 3) s'étire pour ATTEINDRE
+      // la gueule : rootPivot → mouth de CETTE planche/frame (recalculé des ancres).
+      let st = bf <= 2 ? 1
+        : real / (((pl.pf && pl.pf[bf]) || HYD3D_BITE_LEN[bf] || 1) * HYD3D_SCALE);
       if (st < 0.8) st = 0.8; else if (st > 1.25) st = 1.25;   // …borné [0,8 ; 1,25] — au-delà : l'écart RESTE
+      // H3D18 — LE CABRAGE ET LE RETRAIT partent/reviennent à l'AZIMUT DE REPOS de
+      // CETTE tête (plus de passage par le centre pour les têtes latérales). Poids
+      // w = 1 au cabrage (0-2) et au retrait (8-9), 0 au FOND de la plongée (≥5) :
+      // la planche pivote de sa pose de repos vers l'azimut visé, puis revient.
+      const w = bf <= 2 ? 1 : bf <= 5 ? Math.max(0, (5 - bf) / 3) : bf >= 8 ? (bf - 7) / 2 : 0;
+      // HYDnat — LE COU VIT : un petit THRASH pendant la TENUE (bitePh 3) — la
+      // tête RONGE sa prise au lieu d'être un plank figé (lecture « PNG »).
+      const sway = h.bitePh === 3 ? Math.sin(this.time * 17 + i * 2.1) * 0.03 : 0;
       ctx.save();                                               // HYD7 : save/restore APPARIÉS — rien entre les deux
       ctx.translate(hbs.x, hbs.y);                              // rootPivot [704, 154.5] posé SUR le socle
-      ctx.rotate(ex);                                           // H3D13 — LE RESTE borné SEUL : la planche EST DÉJÀ RENDUE à son azimut (−60…+60) — pl.a y était compté DEUX FOIS
+      ctx.rotate(ex + HYD3D_REST[i] * w + sway);               // H3D13 le RESTE borné · H3D18 + l'azimut de repos · HYDnat le thrash
       ctx.scale(HYD3D_SCALE * st, HYD3D_SCALE * st);            // H3D13 — UNIFORME PARTOUT : l'étirement suit l'AXE DE LA PLANCHÉ (la verticale, que pour la planche 0°)
       ctx.drawImage(imB, bf * 1408, 0, 1408, 1024,              // la cellule courante (1408 × 1024 — H3D14 re-rendu)
         -704, -154.5, 1408, 1024);                              // rootPivot à l'ORIGINE
       ctx.restore();                                            // zéro état fuité
+      // HYDnat — LE COLLIER DE SOCLE : un recès sombre et écailleux POSÉ sur la
+      // jonction plank/corps (monde, APRÈS le plank) — il mange le bord dur
+      // rectangulaire du sprite (plainte « on voit que c'est une PNG ») pour que
+      // le cou paraisse SORTIR du corps. Dégradé radial → 0 au bord (zéro disque).
+      const colR = 64 * HYD3D_SCALE;
+      const cg = ctx.createRadialGradient(hbs.x, hbs.y, 0, hbs.x, hbs.y, colR);
+      cg.addColorStop(0, 'rgba(34, 44, 24,' + (0.82 * this.hyd3F).toFixed(3) + ')');
+      cg.addColorStop(0.55, 'rgba(46, 58, 30,' + (0.5 * this.hyd3F).toFixed(3) + ')');
+      cg.addColorStop(1, 'rgba(46, 58, 30, 0)');
+      ctx.fillStyle = cg;
+      ctx.beginPath();
+      ctx.arc(hbs.x, hbs.y, colR, 0, Math.PI * 2);
+      ctx.fill();
     }
     ctx.restore(); // composite + alpha ENSEMBLE — zéro état fuité
   }

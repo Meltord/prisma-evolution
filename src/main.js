@@ -852,6 +852,12 @@ const hydNear = [];       // HYD3b : le vaisseau était à moins de 60 px AU CLA
 const hydSaiDone = [];    // HYDm : la gueule A SAISI le vaisseau — drapeau PAR tête (UNE prise par morsure)
 const hydStunLbl = [];    // HYD10 : « TÊTE ÉTOURDIE » DÉJÀ affiché pour cette tête — drapeau PAR tête (UN label par étourdissement ; retombé quand stunT atteint zéro)
 const HYD_SAI_M = 30;     // px : la MARGE du frôlement qui SAISIT (l'école des zones de boss.js : rr + 30)
+// HYDm+ — LA MORSURE ASSOMME : au CONTACT plein, la gueule immobilise brièvement
+// (ralenti FORT) EN PLUS du prix (vie / barre). Les i-frames du contact
+// (ship.hurt) empêchent la boucle de mort pendant le stun. Réglables au playtest.
+const HYD_BITE_STUN = 1.2;     // s — DURÉE du stun après une morsure (↑ 0,85→1,2 : « elle me mâche », plus punitif)
+const HYD_BITE_STUN_SPD = 0.26; // × vitesse pendant le stun (↓ 0,32→0,26 : quasi cloué — SAISI dans la gueule)
+const HYD_BITE_DMG = 4;        // ?pdv — la morsure mord 4 de PV (↑ 3→4) ; hors ?pdv : 1 vie directe, inchangé
 const tissGraze = [];     // TIS0 : le fil A ÉTÉ FRÔLÉ — drapeau PAR fil (UNE prise par passage : retombé à la sortie de sa bande)
 let tissBossB = null;     // TIS0 : le Tisserand COURANT (les drapeaux repartent NU au prochain métier)
 const GEL_MS = 120;        // BOSS1 : au-delà de cet intervalle RÉEL entre deux images, c'est un GEL
@@ -2854,6 +2860,7 @@ let bossCardSeen = null;                 // le boss dont la carte EST jouée (an
 let bossCardWait = 0;                    // s (BX0b) : attente — le secteur annonce d'abord
 let bossSlowT = 0;                         // ralenti de mort restant (temps réel)
 const HYD3D_M = new URLSearchParams(location.search).has('hyd3d'); // H3D5 — LU UNE FOIS : sous `?hyd3d`, la MORT d'Hydre 3D joue un SPRITE (boss.js a son HYD3D)
+const H3DW_M = !QS.has('no3d'); // Hydre 3D TEMPS RÉEL (PAR DÉFAUT, ?no3d pour revenir au 2D) — la tête 3D est plus grosse : on élargit un peu sa hitbox de morsure (contact fiable)
 let bDeathFx = null;                       // { t, x, y, da, step, kind } — la mort en 3 temps · H3D5 : `kind` identifie le boss
 const BOSS_DEATH_AT = [0.1, 0.42, 0.74];   // s : les trois explosions EN CHAÎNE
 const BOSS_DEATH_OFF = [[-62, -40], [58, -16], [-8, 62]]; // ±60 px autour du centre
@@ -9831,7 +9838,7 @@ function dflTick(wdt) {
 
 /** PW2 — la morsure du CONTACT : ANNULÉE pendant la déferlante (« intouchable
  *  au CONTACT seulement » — les tirs ennemis mordent toujours plus bas). */
-function contactHurt() { if (dflT <= 0) hitShip(); }
+function contactHurt(dmg = 1) { if (dflT <= 0) hitShip(dmg); } // dmg : ?pdv — la part de barre mordue (1 par défaut ; la MORSURE d'Hydre mord plus). Hors ?pdv, 1 contact = 1 vie quel que soit dmg.
 
 function hitShip(dmg = 1) {
   bossFlawless = false; // X13c : ENCAISSER tue le « SANS FAUTE » du boss en cours
@@ -12473,9 +12480,9 @@ function update(dt) {
         particles.burst(bo.x, bo.y, '#ffd166', 18); // …et ça se VOIT (l'or du cœur)
         shake = Math.max(shake, 0.4); // …et ça se SENT (l'école des grandes fenêtres)
       }
-      if (bo.biteAim) { // une tête SE MET EN VISÉE — le son d'annonce le plus DISCRET
+      if (bo.hydSfx) { play(bo.hydSfx, 1, 1.5); bo.hydSfx = ''; } // HYD-SFX — la VOIX d'attaque de l'Hydre (crachat · gaz · souffle · rugissement) — gain ×1,5 : les attaques S'ENTENDENT clairement
+      if (bo.biteAim) { // une tête SE MET EN VISÉE — le RUGISSEMENT (bo.hydSfx) EST son annonce
         bo.biteAim = false;
-        play('ping', 0.8); // le ping GRAVE : l'annonce ne couvre jamais la rafale
         if (!hydBiteAnn) { // UNE seule fois par partie — l'aide des morsures
           hydBiteAnn = true;
           announce('Les têtes mordent : esquive la ligne rouge — la frôler charge ton ultime');
@@ -12502,13 +12509,19 @@ function update(dt) {
         if (bs.on && !hydPrevOn[i]) { hydHitDone[i] = false; hydSaiDone[i] = false; } // une morsure NEUVE : les drapeaux retombent
         if (bs.on) { // — LA GUEULE MORDE : collision gueule ↔ vaisseau
           const dx = bs.x - ship.x, dy = bs.y - ship.y;
-          const rr = bs.r + ship.halfH * 0.8; // la mâchoire (petite tête × 0,7 déjà cuite côté boss.js)
+          const rr = H3DW_M ? bs.r * 1.25 + ship.halfH   // 3D : tête plus grosse → hitbox élargie, le contact VISUEL retire bien une vie
+                            : bs.r + ship.halfH * 0.8;    // 2D : la mâchoire (petite tête × 0,7 déjà cuite côté boss.js)
           const rr2 = dx * dx + dy * dy;
           if (!hydHitDone[i] && !ship.dash.on && ship.invincible <= 0 && ship.ghost <= 0) {
-            if (rr2 < rr * rr) { // — LE CONTACT (le cœur de la gueule) : 1 vie + l'invulnérabilité NORMALE…
+            if (rr2 < rr * rr) { // — LE CONTACT (le cœur de la gueule) : vie + STUN + l'invulnérabilité…
               hydHitDone[i] = true; // UNE morsure, UNE MORSDURE — pas de grignotage par frame
-              contactHurt();        // MÊME fonction que le contact d'ennemi : bouclier puis vie (PW2)
-              spawnPickLabel('CROQUÉ !', '#ff5252', ship.x, ship.y - 58);
+              // HYDm+ — ELLE ASSOMME : le stun (ralenti FORT) est posé AVANT contactHurt
+              // (applyBalBfx refuse si invincible ; ici on ne l'est pas — le bloc l'exige).
+              applyBalBfx('ralenti', bo);                 // le vaisseau est « assommé » — RALENTI
+              fxBalT = HYD_BITE_STUN; ship.fxSpeed = HYD_BITE_STUN_SPD; // …plus long ET plus fort qu'un ralenti normal
+              contactHurt(HYD_BITE_DMG); // MÊME fonction que le contact d'ennemi : bouclier puis vie (PW2) ; ?pdv : la barre MORD plus
+              spawnPickLabel('CROQUÉ !', '#ff5252', ship.x, ship.y - 74);
+              play('hydChomp', 1, 1.2);                   // HYD — la GUEULE CLAQUE : le « cronch » de la morsure (le contact SE SENT à l'oreille)
               // HYDm : plus de traîne après un CONTACT — la vie est déjà le prix.
             } else if (!hydSaiDone[i] && rr2 < (rr + HYD_SAI_M) * (rr + HYD_SAI_M)) { // — LE FRÔLEMENT (dans la marge, sans contact) : SAISI BREF
               hydSaiDone[i] = true; // UNE prise par morsure — la traîne DOUCE (60 px/s · 0,5 s) et protège (fxSaiProt)
@@ -14798,7 +14811,8 @@ function draw() {
     }
     p.draw(ctx);
   }
-  for (const b of ebullets) b.draw(ctx);
+  const hydFront = swarm.boss && !swarm.boss.dead && swarm.boss.kind === 'hydre' && H3DW_M; // HYD-FRONT : les projectiles de l'Hydre 3D passent DEVANT sa coque (redessinés après les ennemis, plus bas) — avant, ils disparaissaient derrière le corps 3D
+  if (!hydFront) for (const b of ebullets) b.draw(ctx);
 
   // AIM1 — LE CHAMP MAGNÉTIQUE SE VOIT : cercle autour du vaisseau, rayon = le
   // champ RÉEL (swarm.gravR — ×2 avec BASTION GELÉ). UNE seule construction de
@@ -14925,6 +14939,7 @@ function draw() {
     }
   }
   ctx.globalAlpha = 1;
+  if (hydFront) for (const b of ebullets) if (!b.dead) b.draw(ctx); // HYD-FRONT : les crachats/globes de l'Hydre REPASSENT DEVANT sa coque 3D
   if (veilOn && X13E.fog) ctx.drawImage(X13E.fog, veilLeft ? 0 : W / 2, 0); // le voile lui-même…
   // ——— F2 LES VAGUES ÉVÉNEMENTS AU-DESSUS DES COQUES :
   // BLACK-OUT — le voile noir (alpha 0,92) SAUF le cercle de lumière (170 px,

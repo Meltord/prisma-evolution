@@ -496,6 +496,11 @@
        à z-index égal, il se PEINT au-dessus de #overlay. -->
   <div id="arb-overlay" class="hidden"></div>
 
+  <!-- H3DW : import map pour Three.js (Hydre 3D temps réel, derrière ?h3d).
+       Vendored, 100% offline — aucune dépendance CDN. -->
+  <script type="importmap">
+  { "imports": { "three": "./src/vendor/three/three.module.js" } }
+  </script>
   <script type="module" src="src/main.js"></script>
 </body>
 </html>

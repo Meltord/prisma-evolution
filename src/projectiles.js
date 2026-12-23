@@ -282,14 +282,33 @@ function shotStyleSprite(style, color) {
         g.globalAlpha = 0.9;
         g.beginPath(); g.arc(m - 2, m - 2, 1.5, 0, Math.PI * 2); g.fill();
         break;
-      case 'acide': // crachat en goutte (pointe EN HAUT) + uneissiure qui tombe
+      case 'acide': { // GLOBE DE VENIN — blob toxique irrégulier, cœur blanc-chaud, auréole, gouttes
+        g.save();
+        // auréole toxique translucide (le venin RAYONNE)
+        g.globalAlpha = 0.22;
+        g.beginPath(); g.arc(m, m, m - 0.5, 0, Math.PI * 2); g.fill();
+        // corps irrégulier : deux bulbes fondus (jamais un rond parfait)
+        g.globalAlpha = 1;
         g.beginPath();
-        g.moveTo(m, 1.5);
-        g.bezierCurveTo(SHOT_S - 3.5, m + 1, SHOT_S - 4, SHOT_S - 2.5, m, SHOT_S - 2);
-        g.bezierCurveTo(4, SHOT_S - 2.5, 3.5, m + 1, m, 1.5);
-        g.closePath(); g.fill();
-        g.beginPath(); g.arc(SHOT_S - 4, SHOT_S - 3.5, 1.4, 0, Math.PI * 2); g.fill();
+        g.arc(m, m + 0.6, m - 3, 0, Math.PI * 2);
+        g.arc(m + 1.4, m - 1.8, (m - 3) * 0.66, 0, Math.PI * 2);
+        g.fill();
+        // liseré sombre toxique (contour qui mord)
+        g.strokeStyle = 'rgba(16,46,8,0.65)'; g.lineWidth = 1.5;
+        g.beginPath(); g.arc(m, m + 0.6, m - 3, 0, Math.PI * 2); g.stroke();
+        // cœur blanc-chaud (le venin brûle de l'intérieur)
+        g.fillStyle = '#f2ffcf'; g.globalAlpha = 0.95;
+        g.beginPath(); g.arc(m - 0.8, m - 1, (m - 3) * 0.44, 0, Math.PI * 2); g.fill();
+        // spéculaire net
+        g.fillStyle = '#ffffff'; g.globalAlpha = 0.92;
+        g.beginPath(); g.arc(m - 2.2, m - 2.6, 1.3, 0, Math.PI * 2); g.fill();
+        // gouttes qui suintent (acide qui coule)
+        g.fillStyle = color; g.globalAlpha = 1;
+        g.beginPath(); g.arc(m + 2.6, SHOT_S - 2.5, 1.7, 0, Math.PI * 2); g.fill();
+        g.beginPath(); g.arc(m - 3, SHOT_S - 4, 1.1, 0, Math.PI * 2); g.fill();
+        g.restore();
         break;
+      }
       case 'rayon': // faisceau FIN à cœur blanc — la lumière du Prisme
         g.fillRect(m - 2, 1.5, 4, SHOT_S - 3);
         g.fillStyle = '#ffffff';
@@ -529,6 +548,26 @@ export class Bullet {
       this._drawBody(ctx);
       ctx.globalAlpha = a0;
       return;
+    }
+    // HYD — GLOBE DE VENIN : traînée + halo additif DERRIÈRE le corps (peu de globes à
+    // l'écran → coût négligeable, zéro shadowBlur). Les crachats/salves de l'Hydre
+    // deviennent de vrais projectiles toxiques lumineux, pas des petites billes.
+    if (this.hyd && this.dying <= 0) {
+      const a0 = ctx.globalAlpha;
+      const sp = Math.hypot(this.vx, this.vy) || 1;
+      const ux = this.vx / sp, uy = this.vy / sp;
+      const rr = Math.max(this.w, this.h) * 0.5;
+      ctx.save();
+      ctx.fillStyle = this.color;
+      for (let i = 1; i <= 3; i++) { // la traînée qui fume
+        ctx.globalAlpha = a0 * (0.24 - i * 0.055);
+        ctx.beginPath(); ctx.arc(this.x - ux * i * rr * 0.9, this.y - uy * i * rr * 0.9, rr * (1 - i * 0.18), 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.globalCompositeOperation = 'lighter'; // le halo qui irradie
+      ctx.globalAlpha = a0 * 0.4;
+      ctx.beginPath(); ctx.arc(this.x, this.y, rr + 4, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+      ctx.globalAlpha = a0;
     }
     this._drawBody(ctx);
     // BAL-A — LE LISERÉ DE L'EFFET : un anneau de la couleur TAGUÉE autour du tir
