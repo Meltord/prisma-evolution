@@ -32,7 +32,7 @@ const vEnds = new Float64Array(V_RING);
 const vNames = new Array(V_RING).fill(''); // X10e : nom de chaque voix en vol
 let vHead = 0;
 
-const PRIORITY = new Set(['hurt', 'bomb', 'killBig']); // traversent le plafond
+const PRIORITY = new Set(['hurt', 'bomb', 'killBig', 'hydSpit', 'hydGas', 'hydBreath', 'hydRoar', 'hydChomp']); // traversent le plafond de voix — HYD : les VOIX D'ATTAQUE du boss sont des télégraphes, elles ne doivent JAMAIS être noyées par les tirs du joueur (cap 12)
 
 // X10e — SIGNATURES DE TIR : les CINQ variantes partagent un plafond de 6
 // voix — la rafale d'un build étoilé ne couvre pas les autres effets.
@@ -96,6 +96,14 @@ const SFX = {
   raidWarn: { ms: 200, dur: 0.55, fn: () => { noise({ dur: 0.42, vol: 0.15, f: 320, f1: 2600 }); tone({ f0: 84, f1: 210, t: 'sawtooth', dur: 0.42, vol: 0.1 }); } }, // X22 : les RÉACTEURS de l'escadrille — l'annonce du piqué (0,5 s)
   wave:     { ms: 300, dur: 0.52, fn: () => tone({ f0: 240, f1: 720, t: 'triangle', dur: 0.35, vol: 0.18 }) },
   bossWarn: { ms: 400, dur: 0.88, fn: () => { for (const at of [0, 0.4]) { tone({ f0: 138, t: 'square', dur: 0.26, vol: 0.26, at }); tone({ f0: 185, t: 'square', dur: 0.26, vol: 0.18, at }); } } },
+  // ——— L'HYDRE : SES PROPRES BRUITS D'ATTAQUE (créature organique toxique) ———
+  // Chaque attaque a sa voix : le CRACHAT acide, le NUAGE de gaz, le GROS SOUFFLE
+  // et le RUGISSEMENT quand une gueule se cabre. 100 % synthétisés (tone/noise).
+  hydSpit:   { ms: 55,  dur: 0.32, fn: () => { noise({ dur: 0.2, vol: 0.24, f: 2100, f1: 360 }); tone({ f0: 560, f1: 150, t: 'sawtooth', dur: 0.14, vol: 0.13 }); noise({ dur: 0.12, vol: 0.12, f: 760, f1: 240, at: 0.05 }); } }, // crachat : « ptchht » acide
+  hydGas:    { ms: 120, dur: 0.62, fn: () => { noise({ dur: 0.56, vol: 0.2, f: 1050, f1: 300, ft: 'lowpass' }); tone({ f0: 180, f1: 88, t: 'sine', dur: 0.4, vol: 0.09 }); noise({ dur: 0.3, vol: 0.09, f: 400, f1: 180, at: 0.12 }); } }, // nuage : « fsssshh » bas
+  hydBreath: { ms: 140, dur: 0.82, fn: () => { noise({ dur: 0.76, vol: 0.27, f: 1500, f1: 520 }); tone({ f0: 112, f1: 66, t: 'sawtooth', dur: 0.62, vol: 0.11 }); noise({ dur: 0.34, vol: 0.14, f: 3000, f1: 1100 }); } }, // gros souffle : la bourrasque toxique
+  hydRoar:   { ms: 220, dur: 0.6,  fn: () => { tone({ f0: 250, f1: 92, t: 'sawtooth', dur: 0.46, vol: 0.23 }); tone({ f0: 165, f1: 72, t: 'square', dur: 0.42, vol: 0.12, at: 0.02 }); noise({ dur: 0.4, vol: 0.12, f: 620, f1: 210 }); } }, // le rugissement du cabrage
+  hydChomp:  { ms: 90,  dur: 0.4,  fn: () => { tone({ f0: 300, f1: 58, t: 'square', dur: 0.1, vol: 0.28 }); noise({ dur: 0.17, vol: 0.24, f: 900, f1: 170 }); tone({ f0: 150, f1: 54, t: 'sawtooth', dur: 0.24, vol: 0.19, at: 0.04 }); } }, // HYD — LA GUEULE CLAQUE sur le vaisseau : « cronch » humide (CROQUÉ)
   gameOver: { ms: 900, dur: 1.3,  fn: () => { tone({ f0: 420, f1: 90, t: 'sawtooth', dur: 0.8, vol: 0.22 }); tone({ f0: 316, f1: 70, t: 'sawtooth', dur: 0.95, vol: 0.18, at: 0.12 }); } },
   // X5b : L'ARCHITECTE annonce sa vague — la gorge du bas (bossWarn ×0,62 en
   // jeu), deux accords GRAVES qui ne relèvent pas d'un boss de palier.
@@ -256,7 +264,8 @@ function ensure() {
 // ——— Pré-rendu ÉTALÉ : la file commence par ce qui compte en combat —————
 const PREWARM_ORDER = ['kill', 'pop', 'enemyHit', 'shoot', 'shootTri', 'shootCer', 'shootCar', 'shootHex', 'shootSpi', 'coreHit', 'graze', 'powerup',
   'ping', 'devour', 'shieldHit', 'land', 'whoosh', 'wave', 'bossWarn', 'coin', 'upgrade',
-  'ui', 'hurt', 'bomb', 'killBig', 'boom', 'gameOver', 'finalWarn', 'victory']; // X5b : l'Architecte et la victoire cuisent eux aussi · PW1 §5 : le boom des élites cuit lui aussi
+  'ui', 'hurt', 'bomb', 'killBig', 'boom', 'gameOver', 'finalWarn', 'victory',
+  'hydSpit', 'hydGas', 'hydBreath', 'hydRoar', 'hydChomp']; // X5b : l'Architecte et la victoire cuisent eux aussi · PW1 §5 : le boom des élites cuit lui aussi · HYD : les voix de l'Hydre (+ la morsure hydChomp)
 
 function startPrewarm() {
   const pump = () => {

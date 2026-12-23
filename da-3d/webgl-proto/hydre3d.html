@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Hydre — proto 3D temps réel</title>
+<style>
+  html,body{margin:0;height:100%;background:#05070c;overflow:hidden;font-family:system-ui,sans-serif}
+  #stage{position:fixed;inset:0}
+  canvas{display:block}
+  #hud{position:fixed;left:12px;top:10px;color:#9fe6ff;font-size:12px;line-height:1.5;
+       background:rgba(8,12,20,.55);padding:8px 10px;border:1px solid #1d3a4a;border-radius:8px;
+       text-shadow:0 1px 2px #000;pointer-events:none;max-width:320px}
+  #hud b{color:#b8ff4d}
+  #tag{position:fixed;right:12px;top:10px;color:#ffcf5c;font-size:12px;
+       background:rgba(8,12,20,.55);padding:6px 9px;border:1px solid #4a3a1d;border-radius:8px}
+</style>
+<!-- ESM import map : "three" → le build vendored (jeu 100% offline, aucune dépendance CDN) -->
+<script type="importmap">
+{ "imports": { "three": "./vendor/three.module.js" } }
+</script>
+</head>
+<body>
+<div id="stage"></div>
+<div id="hud">
+  <div><b>HYDRE — proto 3D temps réel</b> (Three.js / WebGL)</div>
+  <div id="src">modèle : <i>chargement…</i></div>
+  <div>anim : <span id="anim">idle</span> &nbsp; fps : <span id="fps">–</span></div>
+  <div style="margin-top:4px;color:#7f8ea0">touches : [B] morsure · [1] idle · [R] rotation libre</div>
+</div>
+<div id="tag" id="mode">couche WebGL — posée sur le jeu 2D</div>
+
+<script type="module">
+import * as THREE from 'three';
+
+const stage = document.getElementById('stage');
+const W = () => stage.clientWidth, H = () => stage.clientHeight;
+
+// —— Renderer TRANSPARENT (alpha) : la couche 3D se POSE sur le canvas 2D du jeu.
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
+renderer.setSize(W(), H());
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
+stage.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene(); // pas de fond : alpha → le jeu 2D transparaît
+
+// —— Caméra : le shmup regarde le boss ~DE FACE, légèrement en plongée (le concept
+// IA était une vue de FACE). Cadrage vertical, boss dans le tiers haut.
+const cam = new THREE.PerspectiveCamera(42, W() / H(), 0.1, 100);
+const _isHead = new URLSearchParams(location.search).get('model')?.includes('head-proto');
+if (_isHead) { cam.position.set(0, 0.2, 5.2); cam.lookAt(0, 0, 0); }   // tête seule : cadrage serré
+else { cam.position.set(0, 0.5, 13.5); cam.lookAt(0, 0.1, 0); }         // créature complète
+
+// —— Éclairage 3 points : key chaude, fill froid faible, rim vert (la chair de ruche).
+const key = new THREE.DirectionalLight(0xfff0dd, 2.2); key.position.set(3.5, 5, 6);
+const fill = new THREE.DirectionalLight(0x6fb0ff, 0.6); fill.position.set(-5, 1, 3);
+const rim = new THREE.DirectionalLight(0xb8ff4d, 1.5); rim.position.set(-2, 4, -6);
+const amb = new THREE.AmbientLight(0x20304a, 0.8);
+scene.add(key, fill, rim, amb);
+// un halo vert bas (le cœur de ruche) pour l'ambiance
+const core = new THREE.PointLight(0x8dff3a, 1.2, 12, 2); core.position.set(0, -0.2, 1.5); scene.add(core);
+
+// ———————————————————————————————————————————————————————————————————————
+// PLACEHOLDER procédural : une tête reptilienne approximative construite en
+// primitives (museau allongé + mâchoire + crocs + yeux fendus + cornes + cou
+// segmenté articulé en VRAIE 3D). Ce n'est PAS le look final — il sert à
+// prouver que la couche WebGL rend + anime en 3D réelle (rotation de volume,
+// lumière, pas de sprite). Le glTF cuit depuis Blender le REMPLACERA.
+// ———————————————————————————————————————————————————————————————————————
+const scaleMat = new THREE.MeshStandardMaterial({ color: 0x5d6a3a, roughness: 0.62, metalness: 0.15,
+  emissive: 0x15280a, emissiveIntensity: 0.6, flatShading: false });
+const boneMat = new THREE.MeshStandardMaterial({ color: 0xd8d2b8, roughness: 0.45, metalness: 0.2 });
+const eyeMat = new THREE.MeshStandardMaterial({ color: 0xff6a2a, emissive: 0xff7a1a, emissiveIntensity: 2.2, roughness: 0.3 });
+
+function buildHead() {
+  const g = new THREE.Group();
+  // crâne
+  const skull = new THREE.Mesh(new THREE.SphereGeometry(0.5, 32, 24), scaleMat);
+  skull.scale.set(1, 0.9, 1.25); g.add(skull);
+  // museau (cône allongé vers l'avant +z)
+  const snout = new THREE.Mesh(new THREE.ConeGeometry(0.34, 1.0, 24), scaleMat);
+  snout.rotation.x = Math.PI / 2; snout.position.set(0, -0.05, 0.75); g.add(snout);
+  // mâchoire inférieure (pivotable → la gueule s'ouvre)
+  const jaw = new THREE.Group(); jaw.position.set(0, -0.18, 0.15);
+  const jawM = new THREE.Mesh(new THREE.ConeGeometry(0.26, 0.8, 20), scaleMat);
+  jawM.rotation.x = Math.PI / 2; jawM.position.set(0, 0, 0.5); jaw.add(jawM); g.add(jaw);
+  g.userData.jaw = jaw;
+  // crocs
+  for (const sx of [-1, 1]) for (let i = 0; i < 3; i++) {
+    const f = new THREE.Mesh(new THREE.ConeGeometry(0.035, 0.18, 8), boneMat);
+    f.rotation.x = Math.PI; f.position.set(sx * (0.12 - i * 0.02), -0.12, 0.5 + i * 0.22); g.add(f);
+  }
+  // cornes balayées en arrière
+  for (const sx of [-1, 1]) {
+    const horn = new THREE.Mesh(new THREE.ConeGeometry(0.07, 0.6, 10), boneMat);
+    horn.position.set(sx * 0.28, 0.32, -0.25); horn.rotation.set(-0.9, 0, sx * 0.5); g.add(horn);
+  }
+  // yeux fendus lumineux
+  for (const sx of [-1, 1]) {
+    const e = new THREE.Mesh(new THREE.SphereGeometry(0.1, 16, 12), eyeMat);
+    e.scale.set(1, 0.55, 1); e.position.set(sx * 0.28, 0.12, 0.45); g.add(e);
+  }
+  return g;
+}
+
+// cou segmenté : une CHAÎNE d'os articulés (pivot réel) → ondulation 3D
+const NECK_SEG = 6;
+const neck = new THREE.Group();
+const segs = [];
+let parent = neck;
+for (let i = 0; i < NECK_SEG; i++) {
+  const seg = new THREE.Group();
+  const r = 0.34 - i * 0.012;
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.92, r, 0.42, 16), scaleMat);
+  m.position.y = 0.21; // l'os part de l'origine du groupe vers le haut
+  seg.add(m);
+  parent.add(seg);
+  seg.position.y = (i === 0) ? 0 : 0.42; // empilés
+  segs.push(seg);
+  parent = seg;
+}
+const head = buildHead();
+head.position.y = 0.42; head.rotation.x = -0.2;
+parent.add(head);
+
+// le corps (dôme carapace à alvéoles) + cœur vert
+const bodyMat = new THREE.MeshStandardMaterial({ color: 0x4a5530, roughness: 0.7, metalness: 0.1, emissive: 0x0c1605, emissiveIntensity: 0.5 });
+const body = new THREE.Mesh(new THREE.SphereGeometry(1.5, 40, 28), bodyMat);
+body.scale.set(1.15, 0.85, 1); body.position.set(0, -0.3, 0);
+const heart = new THREE.Mesh(new THREE.SphereGeometry(0.42, 24, 18),
+  new THREE.MeshStandardMaterial({ color: 0x8dff3a, emissive: 0x8dff3a, emissiveIntensity: 2.6, roughness: 0.3 }));
+heart.position.set(0, -0.1, 0.95);
+
+const rig = new THREE.Group();
+neck.position.set(0, 0.35, 0.35);
+rig.add(body, heart, neck);
+rig.position.y = 0.4;
+scene.add(rig);
+
+// ——— état d'anim
+let placeholder = true;
+let mixer = null, clips = {}, action = null;
+let mode = 'idle';
+const clock = new THREE.Clock();
+
+// hooks capture/clavier
+window.__hydSet = (m) => setMode(m);
+function setMode(m) { mode = m; document.getElementById('anim').textContent = m; biteT = (m === 'bite') ? 0 : biteT; }
+window.addEventListener('keydown', e => {
+  if (e.key === 'b' || e.key === 'B') { setMode('bite'); window.__playClip('bite'); }
+  if (e.key === '1') { setMode('idle'); window.__playClip('idle'); }
+  if (e.key === 'o' || e.key === 'O') window.__playClip('roar');
+  if (e.key === 'r' || e.key === 'R') setMode('spin');
+});
+// joue un clip nommé (idle/bite/roar) avec fondu — actif quand le glb est riggé
+window.__playClip = (name) => {
+  if (!mixer || !clips[name.toLowerCase()]) return;
+  const next = mixer.clipAction(clips[name.toLowerCase()]);
+  if (action && action !== next) { next.reset().play(); action.crossFadeTo(next, 0.22, false); }
+  else next.reset().play();
+  action = next; document.getElementById('anim').textContent = name;
+};
+
+// ——— chargement du vrai modèle (glTF) s'il existe ; sinon placeholder
+// ?model= pour choisir le .glb (défaut : hydre-head.glb)
+const MODEL = new URLSearchParams(location.search).get('model') || 'hydre-head.glb';
+let loadedModel = null;
+import('./vendor/jsm/loaders/GLTFLoader.js').then(({ GLTFLoader }) => {
+  const loader = new GLTFLoader();
+  loader.load('./models/' + MODEL, (gltf) => {
+    // le vrai modèle arrive : on retire le placeholder
+    scene.remove(rig); placeholder = false;
+    const m = gltf.scene; m.position.set(0, 0, 0);
+    loadedModel = m; window.__model = m;
+    scene.add(m);
+    let clipInfo = 'statique';
+    if (gltf.animations && gltf.animations.length) {
+      mixer = new THREE.AnimationMixer(m);
+      for (const c of gltf.animations) clips[c.name.toLowerCase()] = c;
+      const start = clips['idle'] || gltf.animations[0];
+      action = mixer.clipAction(start); action.play();
+      document.getElementById('anim').textContent = start.name;
+      clipInfo = 'clips: ' + gltf.animations.map(c => c.name).join(', ');
+    }
+    document.getElementById('src').innerHTML = 'modèle : <b>glTF (Blender)</b> ✓ · ' + clipInfo;
+  }, undefined, () => {
+    // 404 / pas encore exporté → on garde le placeholder
+    document.getElementById('src').innerHTML = 'modèle : <span style="color:#ff9f43">PLACEHOLDER procédural</span> (en attente du glTF Blender)';
+  });
+});
+
+// ——— boucle
+let biteT = 0, spin = 0, fpsT = 0, frames = 0;
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(0.05, clock.getDelta());
+  const t = clock.elapsedTime;
+
+  if (placeholder) {
+    // IDLE : respiration carapace + ondulation du cou (chaque segment déphasé) + cœur qui pulse
+    const breathe = 1 + Math.sin(t * 1.6) * 0.03;
+    body.scale.set(1.15 * breathe, 0.85 * (2 - breathe), 1 * breathe);
+    heart.material.emissiveIntensity = 2.1 + Math.sin(t * 3.0) * 0.8;
+    core.intensity = 1.0 + Math.sin(t * 3.0) * 0.5;
+
+    let biteBend = 0, jawOpen = 0;
+    if (mode === 'bite') {
+      biteT += dt;
+      // cabrage (0-0.25s) → plongée (0.25-0.55) → tenue → retour (jusqu'à 1.4s) : boucle
+      const p = biteT % 1.5;
+      if (p < 0.25) { biteBend = -0.5 * (p / 0.25); jawOpen = 0.9 * (p / 0.25); }
+      else if (p < 0.55) { const q = (p - 0.25) / 0.3; biteBend = -0.5 + 1.3 * q; jawOpen = 0.9; }
+      else if (p < 0.8) { biteBend = 0.8; jawOpen = 0.1; }
+      else { const q = (p - 0.8) / 0.7; biteBend = 0.8 * (1 - q); jawOpen = 0; }
+    } else if (mode === 'spin') { spin += dt * 0.8; rig.rotation.y = spin; }
+    if (mode !== 'spin') rig.rotation.y += (0 - rig.rotation.y) * 0.1;
+
+    for (let i = 0; i < segs.length; i++) {
+      const sway = Math.sin(t * 1.7 - i * 0.5) * 0.06;           // ondulation idle (serpent)
+      const bend = (mode === 'bite') ? biteBend * (0.4 + i / segs.length * 0.6) * 0.18 : 0;
+      segs[i].rotation.x = sway + bend + (i === 0 ? -0.15 : 0);
+      segs[i].rotation.z = Math.cos(t * 1.3 - i * 0.6) * 0.04;
+    }
+    head.userData.jaw.rotation.x = (mode === 'bite') ? 0.5 + jawOpen : 0.2 + Math.sin(t * 0.8) * 0.05;
+    head.rotation.x = -0.2 + (mode === 'bite' ? 0 : Math.sin(t * 1.5) * 0.05);
+  } else {
+    if (mixer) mixer.update(dt);
+    // rotation libre pour prouver que le sculpt tient sous tous les angles
+    if (loadedModel) {
+      if (mode === 'spin') { spin += dt * 0.9; loadedModel.rotation.y = spin; }
+      else loadedModel.rotation.y += (0 - loadedModel.rotation.y) * 0.08;
+    }
+  }
+
+  renderer.render(scene, cam);
+  frames++; fpsT += dt;
+  if (fpsT >= 0.5) { document.getElementById('fps').textContent = Math.round(frames / fpsT); frames = 0; fpsT = 0; }
+}
+animate();
+
+addEventListener('resize', () => { cam.aspect = W() / H(); cam.updateProjectionMatrix(); renderer.setSize(W(), H()); });
+// signal "prêt" pour la capture headless
+window.__hydReady = true;
+</script>
+</body>
+</html>
